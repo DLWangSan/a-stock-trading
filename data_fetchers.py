@@ -5,6 +5,7 @@
 import requests
 import pandas as pd
 from datetime import datetime, timedelta
+import time
 import traceback
 import re
 import json
@@ -12,24 +13,120 @@ from utils import get_stock_code_format, get_secid
 
 # ==================== 数据获取函数 ====================
 
-def get_realtime_data(code):
-    """获取实时行情数据"""
+
+def _em_get(url, params=None, referer='https://quote.eastmoney.com', timeout=8, retries=2):
+    """请求东方财富接口并带短连接重试，避免云主机环境下RemoteDisconnected。"""
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        'Referer': referer,
+        'Connection': 'close',
+    }
+    last_exc = None
+    for attempt in range(retries):
+        try:
+            resp = requests.get(url, params=params, timeout=timeout, headers=headers)
+            if resp.status_code == 200:
+                return resp
+        except Exception as exc:
+            last_exc = exc
+            if attempt < retries - 1:
+                time.sleep(0.15)
+    if last_exc:
+        raise last_exc
+    return None
+
+
+def _parse_float(val):
     try:
+        if val in (None, '', '-'):
+            return None
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _fetch_qq_realtime(code):
+    """通过腾讯行情接口获取实时数据（云服务器稳定性远高于新浪hq.sinajs.cn）。"""
+    qq_code = get_stock_code_format(code)
+    url = f"https://qt.gtimg.cn/q={qq_code}"
+    resp = requests.get(
+        url,
+        timeout=5,
+        headers={'User-Agent': 'Mozilla/5.0', 'Connection': 'close'},
+    )
+    resp.encoding = 'gbk'
+    if resp.status_code != 200 or '~' not in resp.text:
+        return None
+    raw = resp.text.split('=', 1)[1].strip().strip('"').strip(';')
+    parts = raw.split('~')
+    if len(parts) < 39:
+        return None
+
+    current_price = _parse_float(parts[3])
+    yesterday_close = _parse_float(parts[4])
+    change_percent = _parse_float(parts[32])
+    if change_percent is None and current_price is not None and yesterday_close:
+        change_percent = ((current_price - yesterday_close) / yesterday_close) * 100.0
+
+    ts = str(parts[30] or '')
+    date_str = f"{ts[0:4]}-{ts[4:6]}-{ts[6:8]}" if len(ts) >= 8 and ts[:8].isdigit() else None
+    time_str = f"{ts[8:10]}:{ts[10:12]}:{ts[12:14]}" if len(ts) >= 14 and ts[:14].isdigit() else None
+
+    vol_lots = _parse_float(parts[6])
+    amt_wan = _parse_float(parts[37])
+    res = {
+        'code': code,
+        'name': parts[1],
+        'open': _parse_float(parts[5]),
+        'yesterday_close': yesterday_close,
+        'current_price': current_price,
+        'high': _parse_float(parts[33]),
+        'low': _parse_float(parts[34]),
+        'volume': vol_lots * 100.0 if vol_lots is not None else None,  # 手转股，对齐新浪口径
+        'amount': amt_wan * 10000.0 if amt_wan is not None else None,  # 万元转元
+        'date': date_str,
+        'time': time_str,
+        'change_percent': change_percent,
+        'turnover_rate': _parse_float(parts[38]),
+        '_pe': _parse_float(parts[39]) if len(parts) > 39 else None,
+        '_circulating_market_cap': _parse_float(parts[44]) if len(parts) > 44 else None,
+        '_total_market_cap': _parse_float(parts[45]) if len(parts) > 45 else None,
+        '_pb': _parse_float(parts[46]) if len(parts) > 46 else None,
+    }
+    for i in range(5):
+        bp = _parse_float(parts[9 + i * 2]) if len(parts) > 9 + i * 2 else None
+        bv = _parse_float(parts[10 + i * 2]) if len(parts) > 10 + i * 2 else None
+        ap = _parse_float(parts[19 + i * 2]) if len(parts) > 19 + i * 2 else None
+        av = _parse_float(parts[20 + i * 2]) if len(parts) > 20 + i * 2 else None
+        res[f'bid{i + 1}_price'] = bp
+        res[f'bid{i + 1}_volume'] = bv * 100.0 if bv is not None else None
+        res[f'ask{i + 1}_price'] = ap
+        res[f'ask{i + 1}_volume'] = av * 100.0 if av is not None else None
+    return res
+
+
+def get_realtime_data(code):
+    """获取实时行情数据（优先腾讯行情，失败回退新浪与东财）。"""
+    try:
+        try:
+            qq = _fetch_qq_realtime(code)
+            if qq and qq.get('current_price') is not None:
+                return {k: v for k, v in qq.items() if not k.startswith('_')}
+        except Exception:
+            pass
+
         sina_code = get_stock_code_format(code)
         url = f"http://hq.sinajs.cn/list={sina_code}"
-        
-        response = requests.get(url, timeout=5, headers={
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-            'Referer': 'http://finance.sina.com.cn'
-        })
-        response.encoding = 'gbk'
-        
-        if response.status_code == 200:
-            data_str = response.text
-            if '=' in data_str:
-                data_part = data_str.split('=')[1].strip().strip('"').strip(';')
+        try:
+            response = requests.get(url, timeout=2.5, headers={
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+                'Referer': 'https://finance.sina.com.cn/',
+                'Connection': 'close',
+            })
+            response.encoding = 'gbk'
+            if response.status_code == 200 and '=' in response.text:
+                data_part = response.text.split('=')[1].strip().strip('"').strip(';')
                 fields = data_part.split(',')
-                
                 if len(fields) >= 32:
                     change_percent = None
                     if fields[2] and fields[3]:
@@ -37,14 +134,8 @@ def get_realtime_data(code):
                             yesterday_close = float(fields[2])
                             current_price = float(fields[3])
                             change_percent = ((current_price - yesterday_close) / yesterday_close) * 100
-                        except:
+                        except Exception:
                             pass
-                    
-                    # 换手率计算：换手率 = (成交量 / 流通股本) * 100%
-                    # 由于新浪API不直接提供换手率，我们需要通过基本面数据计算
-                    # 这里先返回None，在comprehensive数据中会计算
-                    turnover_rate = None
-                    
                     return {
                         'code': code,
                         'name': fields[0],
@@ -58,7 +149,7 @@ def get_realtime_data(code):
                         'date': fields[30] if len(fields) > 30 else None,
                         'time': fields[31] if len(fields) > 31 else None,
                         'change_percent': change_percent,
-                        'turnover_rate': turnover_rate,  # 将在comprehensive数据中计算
+                        'turnover_rate': None,
                         'bid1_volume': float(fields[10]) if len(fields) > 10 and fields[10] else None,
                         'bid1_price': float(fields[11]) if len(fields) > 11 and fields[11] else None,
                         'bid2_volume': float(fields[12]) if len(fields) > 12 and fields[12] else None,
@@ -80,10 +171,44 @@ def get_realtime_data(code):
                         'ask5_volume': float(fields[28]) if len(fields) > 28 and fields[28] else None,
                         'ask5_price': float(fields[29]) if len(fields) > 29 and fields[29] else None,
                     }
+        except Exception:
+            pass
+
+        # 第三兜底：东方财富个股实时接口
+        secid = get_secid(code)
+        resp = _em_get(
+            "https://push2.eastmoney.com/api/qt/stock/get",
+            params={
+                'secid': secid,
+                'fltt': '2',
+                'invt': '2',
+                'fields': 'f43,f44,f45,f46,f47,f48,f57,f58,f60,f168,f170',
+                'ut': 'fa5fd1943c7b386f172d6893dbfba10b',
+            },
+            timeout=5,
+        )
+        if resp is not None:
+            d = (resp.json() or {}).get('data') or {}
+            if d.get('f43') is not None:
+                vol_lots = _parse_float(d.get('f47'))
+                return {
+                    'code': code,
+                    'name': d.get('f58'),
+                    'open': _parse_float(d.get('f46')),
+                    'yesterday_close': _parse_float(d.get('f60')),
+                    'current_price': _parse_float(d.get('f43')),
+                    'high': _parse_float(d.get('f44')),
+                    'low': _parse_float(d.get('f45')),
+                    'volume': vol_lots * 100.0 if vol_lots is not None else None,
+                    'amount': _parse_float(d.get('f48')),
+                    'date': datetime.now().strftime('%Y-%m-%d'),
+                    'time': datetime.now().strftime('%H:%M:%S'),
+                    'change_percent': _parse_float(d.get('f170')),
+                    'turnover_rate': _parse_float(d.get('f168')),
+                }
         return None
     except Exception as e:
         print(f"[API] 获取实时数据失败 {code}: {e}")
-        traceback.print_exc()
         return None
 
 
@@ -187,45 +312,47 @@ def get_minute_kline(code, scale=5, datalen=240, fqt=1):
 
 
 def get_timeline_data(code):
-    """获取分时数据（每分钟的数据点）"""
+    """获取分时数据（优先东方财富trends2接口，失败从5分钟K线提取）。"""
     try:
-        sina_code = get_stock_code_format(code)
-        
-        # 方法1：尝试使用新浪分时数据接口
-        url1 = f"http://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getStockTimeLine"
-        params1 = {'symbol': sina_code, 'scale': 1}
-        
+        # 方法1：东方财富分时trends2接口（新浪getStockTimeLine已下线）
         try:
-            response = requests.get(url1, params=params1, timeout=10, headers={
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-                'Referer': 'http://finance.sina.com.cn'
-            })
-            
-            if response.status_code == 200:
-                data = response.json()
-                if data and isinstance(data, list) and len(data) > 0:
-                    df = pd.DataFrame(data)
-                    if 'time' in df.columns:
+            secid = get_secid(code)
+            resp = _em_get(
+                "https://push2.eastmoney.com/api/qt/stock/trends2/get",
+                params={
+                    'secid': secid,
+                    'fields1': 'f1,f2,f3,f4,f5,f6,f7,f8',
+                    'fields2': 'f51,f52,f53,f54,f55,f56,f57,f58',
+                    'ndays': '1',
+                },
+                timeout=8,
+            )
+            if resp is not None:
+                trends = ((resp.json() or {}).get('data') or {}).get('trends') or []
+                rows = []
+                for item in trends:
+                    parts = str(item).split(',')
+                    if len(parts) >= 7:
                         try:
-                            df['datetime'] = pd.to_datetime(df['time'], unit='s', errors='coerce')
-                        except:
-                            try:
-                                df['datetime'] = pd.to_datetime(df['time'], errors='coerce')
-                            except:
-                                df['datetime'] = pd.date_range(end=datetime.now(), periods=len(df), freq='1min')
-                    
-                    for col in ['price', 'volume', 'amount', 'open', 'high', 'low', 'close']:
-                        if col in df.columns:
-                            df[col] = pd.to_numeric(df[col], errors='coerce')
-                    
-                    if 'datetime' in df.columns:
-                        df = df.sort_values('datetime').reset_index(drop=True)
-                    
+                            rows.append({
+                                'datetime': pd.to_datetime(parts[0], errors='coerce'),
+                                'open': float(parts[1]),
+                                'price': float(parts[2]),
+                                'close': float(parts[2]),
+                                'high': float(parts[3]),
+                                'low': float(parts[4]),
+                                'volume': float(parts[5]) * 100.0,
+                                'amount': float(parts[6]),
+                            })
+                        except (TypeError, ValueError):
+                            continue
+                if rows:
+                    df = pd.DataFrame(rows).dropna(subset=['datetime']).sort_values('datetime').reset_index(drop=True)
                     if len(df) > 0:
                         return df
         except Exception as e:
-            print(f"[API] 方法1获取分时数据失败: {e}")
-        
+            print(f"[API] 东财分时接口获取失败: {e}")
+
         # 方法2：从5分钟K线数据中提取（作为备选）
         print(f"[API] 尝试从5分钟K线提取分时数据...")
         minute_5_df = get_minute_kline(code, scale=5, datalen=48)
@@ -736,12 +863,9 @@ def get_fundamental_data(code):
         }
         
         try:
-            response = requests.get(url, params=params, timeout=10, headers={
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-                'Referer': 'http://quote.eastmoney.com'
-            })
+            response = _em_get(url, params=params, referer='https://quote.eastmoney.com', timeout=10, retries=2)
             
-            if response.status_code == 200:
+            if response is not None and response.status_code == 200:
                 text = response.text
                 
                 # 提取JSON（可能是JSONP格式）
@@ -883,7 +1007,23 @@ def get_fundamental_data(code):
                     print(f"[API] 基本面数据API返回数据格式异常")
         except Exception as e:
             print(f"[API] 获取基本面数据失败: {e}")
-            traceback.print_exc()
+
+        # 腾讯行情估值字段兜底（PE/PB/总市值/流通市值）
+        if result['pe'] is None and result['circulating_market_cap'] is None:
+            try:
+                qq = _fetch_qq_realtime(code)
+                if qq:
+                    result['name'] = result['name'] or qq.get('name')
+                    result['pe'] = qq.get('_pe')
+                    result['pe_ttm'] = qq.get('_pe')
+                    result['pb'] = qq.get('_pb')
+                    result['pb_ratio'] = qq.get('_pb')
+                    result['total_market_cap'] = qq.get('_total_market_cap')
+                    result['circulating_market_cap'] = qq.get('_circulating_market_cap')
+                    if result['circulating_market_cap'] and qq.get('current_price'):
+                        result['circulating_shares'] = result['circulating_market_cap'] / qq['current_price']
+            except Exception:
+                pass
         
         return result
     except Exception as e:
@@ -957,12 +1097,9 @@ def get_industry_comparison(code, sector_info=None):
                 'spt': '1'
             }
             
-            response1 = requests.get(url1, params=params1, timeout=8, headers={
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-                'Referer': 'http://quote.eastmoney.com'
-            })
+            response1 = _em_get(url1, params=params1, referer='https://quote.eastmoney.com', timeout=8, retries=2)
             
-            if response1.status_code == 200:
+            if response1 is not None and response1.status_code == 200:
                 text1 = response1.text
                 if '(' in text1 and '{' in text1:
                     match1 = re.search(r'\{.*\}', text1, re.DOTALL)
@@ -973,8 +1110,8 @@ def get_industry_comparison(code, sector_info=None):
                 else:
                     data1 = json.loads(text1)
                 
-                if isinstance(data1, dict) and 'data' in data1 and 'diff' in data1['data']:
-                    items = data1['data']['diff']
+                items = ((data1 or {}).get('data') or {}).get('diff') or []
+                if items:
                     
                     # 查找板块信息（f13=90表示板块类型）
                     block_code = None
@@ -990,7 +1127,7 @@ def get_industry_comparison(code, sector_info=None):
                         url2 = "https://push2.eastmoney.com/api/qt/clist/get"
                         params2 = {
                             'np': '1',
-                            'fltt': '1',
+                            'fltt': '2',
                             'invt': '2',
                             'fs': f'b:{block_code}+f:!18',
                             'fields': 'f12,f13,f14,f1,f2,f4,f3,f152,f58',
@@ -1002,12 +1139,9 @@ def get_industry_comparison(code, sector_info=None):
                             'dect': '1'
                         }
                         
-                        response2 = requests.get(url2, params=params2, timeout=8, headers={
-                            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-                            'Referer': 'http://quote.eastmoney.com'
-                        })
+                        response2 = _em_get(url2, params=params2, referer='https://quote.eastmoney.com', timeout=8, retries=2)
                         
-                        if response2.status_code == 200:
+                        if response2 is not None and response2.status_code == 200:
                             text2 = response2.text
                             if '(' in text2 and '{' in text2:
                                 match2 = re.search(r'\{.*\}', text2, re.DOTALL)
@@ -1018,10 +1152,8 @@ def get_industry_comparison(code, sector_info=None):
                             else:
                                 data2 = json.loads(text2)
                             
-                            if isinstance(data2, dict) and 'data' in data2 and 'diff' in data2['data']:
-                                stocks = data2['data']['diff']
-                                
-                                if stocks:
+                            stocks = ((data2 or {}).get('data') or {}).get('diff') or []
+                            if stocks:
                                     # 查找目标股票
                                     target_code = code
                                     for idx, stock in enumerate(stocks, 1):
@@ -1103,7 +1235,7 @@ def get_industry_comparison(code, sector_info=None):
             url = "https://push2.eastmoney.com/api/qt/clist/get"
             params = {
                 'np': '1',
-                'fltt': '1',
+                'fltt': '2',
                 'invt': '2',
                 'fs': f'b:{block_code}+f:!18',
                 'fields': 'f12,f13,f14,f1,f2,f4,f3,f152,f58',

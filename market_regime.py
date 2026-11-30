@@ -122,7 +122,8 @@ def get_market_regime(force_refresh: bool = False) -> Dict[str, Any]:
                 ]
 
         try:
-            down_df = ak.stock_dt_pool_em(date=date_text)
+            dt_fn = getattr(ak, 'stock_dt_pool_em', None) or getattr(ak, 'stock_zt_pool_dtgc_em', None)
+            down_df = dt_fn(date=date_text) if dt_fn else None
             if down_df is not None:
                 limit_down_count = int(len(down_df))
         except Exception:
