@@ -1,8 +1,29 @@
 /**
  * API服务 - 与后端通信
  */
+import { resolveDefaultApiBaseUrl, useConfigStore } from '../store/configStore';
 
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:5010';
+const API_BASE_URL = resolveDefaultApiBaseUrl();
+
+function getLocalAIOverrides(): {
+  override_api_key?: string;
+  override_provider?: string;
+  override_model?: string;
+} {
+  const state = useConfigStore.getState();
+  const provider = state.defaultAiProvider;
+  const apiKey = state.getProviderApiKey(provider);
+  const model = state.getProviderModel(provider);
+  const payload: {
+    override_api_key?: string;
+    override_provider?: string;
+    override_model?: string;
+  } = {};
+  if (provider) payload.override_provider = provider;
+  if (apiKey) payload.override_api_key = apiKey;
+  if (model) payload.override_model = model;
+  return payload;
+}
 
 export interface StockRealtime {
   code: string;
@@ -414,7 +435,15 @@ class StockAPI {
   private baseURL: string;
 
   constructor(baseURL: string = API_BASE_URL) {
-    this.baseURL = baseURL;
+    const storedUrl = useConfigStore.getState().apiBaseURL;
+    if (
+      storedUrl
+      && !(typeof window !== 'undefined' && window.location.port !== '5173' && storedUrl.includes('127.0.0.1:5010'))
+    ) {
+      this.baseURL = storedUrl.replace(/\/+$/, '');
+    } else {
+      this.baseURL = baseURL.replace(/\/+$/, '');
+    }
   }
 
   getBaseURL() {
@@ -630,7 +659,7 @@ class StockAPI {
       data: { job_id: string; name: string };
     }>('/api/portfolio/analyze', {
       method: 'POST',
-      body: JSON.stringify({ agent_ids: agentIds }),
+      body: JSON.stringify({ agent_ids: agentIds, ...getLocalAIOverrides() }),
     });
     return data.data;
   }
@@ -689,7 +718,7 @@ class StockAPI {
   async analyzeStock(code: string, agentId: number, useCache: boolean = true): Promise<AnalysisResult> {
     const data = await this.request<{ success: boolean; data: AnalysisResult }>(`/api/ai/analyze/${code}`, {
       method: 'POST',
-      body: JSON.stringify({ agent_id: agentId, use_cache: useCache }),
+      body: JSON.stringify({ agent_id: agentId, use_cache: useCache, ...getLocalAIOverrides() }),
     });
     return data.data;
   }
@@ -706,6 +735,7 @@ class StockAPI {
         agent_ids: agentIds,
         analysis_rounds: analysisRounds,
         debate_rounds: debateRounds,
+        ...getLocalAIOverrides(),
       }),
     });
     return data.data;
@@ -723,6 +753,7 @@ class StockAPI {
         agent_ids: agentIds,
         analysis_rounds: analysisRounds,
         debate_rounds: debateRounds,
+        ...getLocalAIOverrides(),
       }),
     });
     return data.data;
@@ -769,6 +800,7 @@ class StockAPI {
         debate_rounds: debateRounds,
         candidate_context: candidateContext,
         strategy_profile: strategyProfile,
+        ...getLocalAIOverrides(),
       }),
     });
     return data.data;
@@ -914,13 +946,12 @@ class StockAPI {
     return data.success;
   }
 
-  // AI服务工具API
+  // AI服务工具API（通过POST Body传递Key，避免进入URL日志）
   async getAIModels(provider: string, apiKey?: string): Promise<string[]> {
-    const params = new URLSearchParams({ provider });
-    if (apiKey) {
-      params.append('api_key', apiKey);
-    }
-    const data = await this.request<{ success: boolean; data: string[] }>(`/api/ai/models?${params.toString()}`);
+    const data = await this.request<{ success: boolean; data: string[] }>('/api/ai/models', {
+      method: 'POST',
+      body: JSON.stringify({ provider, api_key: apiKey || undefined }),
+    });
     return data.data;
   }
 

@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { stockAPI } from '../services/api';
 import type { Agent } from '../services/api';
+import { resolveDefaultApiBaseUrl, useConfigStore } from '../store/configStore';
 
 const AI_PROVIDERS = [
   { value: 'openai', label: 'OpenAI' },
@@ -13,53 +14,21 @@ const AI_PROVIDERS = [
 ];
 
 export default function Settings() {
-  const [apiBaseURL, setApiBaseURL] = useState('http://127.0.0.1:5010');
-  const [selectedProvider, setSelectedProvider] = useState('openai');
-  const [apiKey, setApiKey] = useState('');
-  const [selectedModel, setSelectedModel] = useState('');
+  const store = useConfigStore();
+  const [apiBaseURL, setApiBaseURL] = useState(() => store.apiBaseURL || resolveDefaultApiBaseUrl());
+  const [selectedProvider, setSelectedProvider] = useState(() => store.defaultAiProvider || 'deepseek');
+  const [apiKey, setApiKey] = useState(() => store.getProviderApiKey(store.defaultAiProvider || 'deepseek'));
+  const [selectedModel, setSelectedModel] = useState(() => store.getProviderModel(store.defaultAiProvider || 'deepseek'));
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState('');
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ success: boolean; message: string } | null>(null);
 
-  // 加载配置
+  // 当provider改变时，从浏览器本地存储加载对应的key和模型（不读取/写入服务器数据库）
   useEffect(() => {
-    loadConfig();
-  }, []);
-
-  const loadConfig = async () => {
-    try {
-      const url = await stockAPI.getConfig('api_base_url');
-      if (url) setApiBaseURL(url);
-
-      const provider = await stockAPI.getConfig('default_ai_provider');
-      if (provider) {
-        setSelectedProvider(provider);
-        // 加载该provider的API key
-        const key = await stockAPI.getConfig(`${provider}_api_key`);
-        if (key) setApiKey(key);
-        // 加载该provider的模型
-        const model = await stockAPI.getConfig(`${provider}_model`);
-        if (model) setSelectedModel(model);
-      }
-    } catch (error) {
-      console.error('加载配置失败:', error);
-    }
-  };
-
-  // 当provider改变时，加载对应的key和模型
-  useEffect(() => {
-    const loadProviderConfig = async () => {
-      try {
-        const key = await stockAPI.getConfig(`${selectedProvider}_api_key`);
-        setApiKey(key || '');
-        const model = await stockAPI.getConfig(`${selectedProvider}_model`);
-        setSelectedModel(model || '');
-      } catch (error) {
-        console.error('加载provider配置失败:', error);
-      }
-    };
-    loadProviderConfig();
+    const current = useConfigStore.getState();
+    setApiKey(current.getProviderApiKey(selectedProvider));
+    setSelectedModel(current.getProviderModel(selectedProvider));
   }, [selectedProvider]);
 
   // 获取模型列表
@@ -73,24 +42,32 @@ export default function Settings() {
     setSaving(true);
     setMessage('');
     try {
-      // 保存后端地址
-      await stockAPI.setConfig('api_base_url', apiBaseURL);
-      stockAPI.setBaseURL(apiBaseURL);
+      const cleanUrl = (apiBaseURL || resolveDefaultApiBaseUrl()).trim().replace(/\/+$/, '');
+      store.setApiBaseURL(cleanUrl);
+      stockAPI.setBaseURL(cleanUrl);
 
-      // 保存AI服务配置
-      await stockAPI.setConfig('default_ai_provider', selectedProvider);
-      await stockAPI.setConfig(`${selectedProvider}_api_key`, apiKey);
+      store.setDefaultAiProvider(selectedProvider);
+      store.setProviderApiKey(selectedProvider, apiKey.trim());
       if (selectedModel) {
-        await stockAPI.setConfig(`${selectedProvider}_model`, selectedModel);
+        store.setProviderModel(selectedProvider, selectedModel.trim());
       }
 
-      setMessage('配置保存成功！');
-      setTimeout(() => setMessage(''), 3000);
+      setMessage('已保存到当前浏览器本地存储（API Key 不会写入服务器数据库）！');
+      setTimeout(() => setMessage(''), 4000);
     } catch (error) {
       setMessage(`保存失败: ${(error as Error).message}`);
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleClearLocalKeys = () => {
+    if (!window.confirm('确认清空当前浏览器本地保存的所有 AI API Key 吗？')) return;
+    store.clearLocalKeys();
+    setApiKey('');
+    setTestResult(null);
+    setMessage('已清空当前浏览器本地保存的所有 API Key。');
+    setTimeout(() => setMessage(''), 3000);
   };
 
   const handleTest = async () => {
@@ -147,7 +124,19 @@ export default function Settings() {
 
       {/* AI服务配置 */}
       <div className="bg-white dark:bg-gray-800 rounded-lg shadow p-6">
-        <h2 className="text-xl font-semibold mb-4 text-gray-900 dark:text-white">AI服务配置</h2>
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+          <h2 className="text-xl font-semibold text-gray-900 dark:text-white">AI服务配置（本地存储模式）</h2>
+          <button
+            type="button"
+            onClick={handleClearLocalKeys}
+            className="rounded border border-red-200 px-3 py-1 text-xs text-red-600 hover:bg-red-50 dark:border-red-800 dark:text-red-400"
+          >
+            清空本地密钥
+          </button>
+        </div>
+        <div className="mb-4 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-800 dark:border-emerald-800 dark:bg-emerald-900/20 dark:text-emerald-300">
+          隐私模式已启用：API Key 与模型配置仅保存在当前浏览器本地（localStorage），不会写入服务器数据库；发起 AI 辩论或分析时仅在请求内存中透传。
+        </div>
         <div className="space-y-4">
           {/* 服务商选择 */}
           <div>

@@ -23,28 +23,14 @@ plans.
 
 ## Highlights
 
-- **Multi-agent debate** — technical, capital-flow, fundamental, sentiment,
-  industry, bullish, and bearish agents analyze the same evidence before an
-  operator produces the final report.
-- **Two stock-selection workflows** — keeps the early-limit-up strong-stock
-  scanner and adds an independent market-wide Four Lights strategy.
-- **Portfolio intelligence** — stores cash, risk limits, trading style, cost,
-  available quantity, targets, stops, and holding thesis.
-- **One-click portfolio analysis** — combines account exposure, every holding's
-  trend, profit/loss, market breadth, major indices, and market sentiment into
-  one prioritized action plan.
-- **Action-oriented output** — supports explicit buy, sell, hold, position
-  adjustment, intraday T-trading, stop-loss, take-profit, and `NO TRADE`
-  decisions.
-- **Signal tracking** — persists strategy snapshots and validates later returns
-  for morning-to-afternoon or afternoon-to-next-session review.
-- **A-share data pipeline** — real-time quotes, intraday and daily K-lines,
-  technical indicators, capital flow, fundamentals, industry comparison, news,
-  and community sentiment.
-- **Multiple LLM providers** — OpenAI, DeepSeek, Qwen, Gemini, SiliconFlow, and
-  Grok-compatible configuration.
-- **Feishu integration** — a self-built Feishu bot can trigger the complete
-  strategy-to-debate pipeline by command.
+- **Multi-agent structured debate** — Chan Theory structure, technical, capital-flow, fundamental, sentiment, industry, bullish, and bearish agents analyze role-tailored evidence and engage in structured cross-examination before an operator produces the final report (`NO TRADE` / defensive cash stance is explicitly supported during weak market regimes).
+- **Chan Theory multi-timeframe resonance (`chan_engine.py` & `chan_strategy.py`)** — deterministic K-line inclusion merging, fractals, strict `Bi` strokes, `Zhongshu` `[ZD, ZG]` detection, MACD area divergence, and Daily + 30m `1B/2B/3B` signal scoring with interactive K-line chart overlays.
+- **A-share market regime engine (`market_regime.py`)** — tracks major index MA20 positioning, liquid breadth, limit-up/limit-down/broken-limit rates, max consecutive boards, and leading sectors to classify market cycles (`ice_point`, `recovery`, `bull_rush`, `divergence`, `ebb_tide`).
+- **Four quantitative stock-selection workflows** — Chan multi-timeframe resonance (`3–10 days`), Four Lights (`1–5 days`), early-limit-up strong-stock scanner (`1–3 days`), and late-session overnight strategy (`overnight`), all backed by signal history tracking and an A-share `T+1` / 100-share-lot historical backtest engine (`backtest_engine.py`).
+- **Portfolio intelligence & T+1 ledger** — tracks cash, risk limits, trading style, cost, `T+1` available quantity (with automatic next-session unlock and buy/sell trade accounting), targets, stops, and one-click whole-portfolio action plans.
+- **Resilient A-share data pipeline** — forward-adjusted (`fqt=1`) Eastmoney K-lines, Tencent/Sina/Eastmoney multi-source realtime quotes, Eastmoney intraday trends (`trends2`), Wilder RSI & ATR14, capital flow, fundamentals, industry comparison, news, and community sentiment.
+- **Browser-local AI key privacy (BYOK)** — AI provider, model, and API keys are stored locally in browser `localStorage` and forwarded in-memory per request without writing keys to the server database (with server-side key masking).
+- **Multiple LLM providers & Feishu integration** — OpenAI, DeepSeek, Qwen, Gemini, SiliconFlow, and Grok-compatible configuration, plus Feishu bot command triggers.
 
 ## TradingAgents-Inspired Research Team
 
@@ -176,19 +162,24 @@ Held stocks are automatically synchronized to the watchlist.
 ```text
 .
 ├── api_server.py                  # Flask entry point
-├── api_routes.py                  # Market, strategy, and AI task APIs
-├── portfolio_routes.py            # Trading profile and position APIs
+├── api_routes.py                  # Market, Chan, strategy, backtest, and AI task APIs
+├── portfolio_routes.py            # Trading profile, buy/sell, and position APIs
+├── chan_engine.py                 # Chan Theory fractals, Bi, Zhongshu, and MACD divergence
+├── chan_strategy.py               # Multi-timeframe Chan resonance scanner
+├── market_regime.py               # A-share market cycle, breadth, and limit-up ecosystem
+├── backtest_engine.py             # T+1 & lot-size historical backtest engine
 ├── four_lights_strategy.py        # Four Lights market-wide scanner
+├── overnight_strategy.py          # Late-session overnight strategy
 ├── strategy_scorer.py             # Strong-stock quantitative ranking
 ├── strategy_signal_service.py     # Signal persistence and validation
 ├── market_context_service.py      # Market sentiment snapshot
 ├── pipeline_feishu.py             # Feishu-triggered strategy pipeline
-├── data_fetchers.py               # Public market-data adapters
-├── technical_indicators.py        # Technical indicator calculations
+├── data_fetchers.py               # Tencent/Eastmoney/Sina resilient market-data adapters
+├── technical_indicators.py        # Wilder RSI, ATR14, MACD, MA, and realtime bar alignment
 ├── models.py                      # SQLite models and migrations
 ├── docs/
 │   └── feishu_setup.md
-└── stock_frontend/                # React + TypeScript + Vite frontend
+└── stock_frontend/                # React + TypeScript + Vite frontend (supports VITE_BASE_PATH)
 ```
 
 ## Quick Start
@@ -216,12 +207,22 @@ npm run dev
 
 The Vite development server runs at `http://localhost:5173`.
 
-### 3. AI Configuration
+### 3. AI Configuration (Local-First BYOK)
 
-Open **Settings** in the web application and configure at least one supported
-provider, API key, and model. Enable at least two agents before starting a
-debate. The default workflow selects five complementary core agents; users can
-select more agents for deeper analysis.
+Open **Settings** in the web application and configure your provider, API key,
+and model. By default, API keys and model preferences are stored **only in your
+browser's `localStorage`** and forwarded in-memory per request—never persisted
+to the server SQLite database. Enable at least two agents before starting a
+debate (five complementary core agents are selected by default).
+
+### 4. Subdirectory Frontend Build (Optional)
+
+To serve the frontend under a subpath such as `/web/` behind Nginx:
+
+```bash
+cd stock_frontend
+VITE_BASE_PATH=/web/ npm run build
+```
 
 Optional environment variable:
 
@@ -254,10 +255,17 @@ See the complete setup guide in
 
 ## Key APIs
 
+- `GET /api/market/regime` — A-share market cycle, breadth, and limit-up/down stats
+- `GET /api/chan/<code>` — multi-timeframe Chan Theory structures & chart overlays
+- `POST /api/strategy/chan/scan` — execute a Chan multi-timeframe resonance scan
+- `GET /api/strategy/chan/history` — Chan signal history and validation
+- `POST /api/strategy/backtest` — historical `T+1` backtest for `chan` / `four_lights`
 - `GET /api/strategy/strong_stocks` — ranked strong-stock candidates
 - `POST /api/strategy/four_lights/scan` — execute a Four Lights scan
 - `GET /api/strategy/four_lights/history` — signal history and validation
-- `GET /api/portfolio` — account and portfolio snapshot
+- `POST /api/strategy/overnight/scan` — execute an overnight ultra-short scan
+- `GET /api/portfolio` — account and portfolio snapshot (with auto `T+1` unlock)
+- `POST /api/portfolio/buy` / `POST /api/portfolio/positions/<id>/sell` — `T+1` & lot-enforced trades
 - `POST /api/portfolio/analyze` — one-click account-level analysis
 - `POST /api/ai/debate/start/<code>` — single-stock debate
 - `POST /api/ai/debate/start_multi` — multi-stock comparative debate

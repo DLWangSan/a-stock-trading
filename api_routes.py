@@ -94,6 +94,32 @@ def _infer_agent_role(agent) -> str:
     return 'technical'
 
 
+def _extract_ai_overrides(body=None):
+    """从请求体或请求头提取纯内存态的AI覆盖配置（不落盘保存API Key）。"""
+    payload = body if isinstance(body, dict) else {}
+    api_key = (
+        payload.get('override_api_key')
+        or payload.get('api_key')
+        or request.headers.get('X-AI-Api-Key')
+        or None
+    )
+    provider = (
+        payload.get('override_provider')
+        or request.headers.get('X-AI-Provider')
+        or None
+    )
+    model = (
+        payload.get('override_model')
+        or request.headers.get('X-AI-Model')
+        or None
+    )
+    return (
+        str(api_key).strip() if api_key else None,
+        str(provider).strip() if provider else None,
+        str(model).strip() if model else None,
+    )
+
+
 def register_routes(app):
     """注册所有API路由"""
     
@@ -696,11 +722,15 @@ def register_routes(app):
     
     @app.route('/api/config', methods=['GET'])
     def get_config_api():
-        """获取所有配置"""
+        """获取所有配置（敏感API Key自动脱敏，不在响应中回传明文）"""
         db = next(get_db())
         try:
             configs = get_all_configs(db)
-            return jsonify({'success': True, 'data': configs})
+            masked = {
+                k: ('***' if ('api_key' in k.lower() and v) else v)
+                for k, v in configs.items()
+            }
+            return jsonify({'success': True, 'data': masked})
         except Exception as e:
             return jsonify({'success': False, 'error': str(e)}), 500
         finally:
@@ -708,10 +738,12 @@ def register_routes(app):
     
     @app.route('/api/config/<key>', methods=['GET'])
     def get_config_key_api(key):
-        """获取单个配置"""
+        """获取单个配置（敏感API Key自动脱敏）"""
         db = next(get_db())
         try:
             value = get_config(db, key)
+            if 'api_key' in str(key).lower() and value:
+                value = '***'
             return jsonify({'success': True, 'data': {key: value}})
         except Exception as e:
             return jsonify({'success': False, 'error': str(e)}), 500
@@ -808,12 +840,17 @@ def register_routes(app):
     
     # ==================== AI服务工具API ====================
     
-    @app.route('/api/ai/models', methods=['GET'])
+    @app.route('/api/ai/models', methods=['GET', 'POST'])
     def get_ai_models():
-        """获取指定AI提供商的可用模型列表"""
+        """获取指定AI提供商的可用模型列表（优先使用POST Body或请求头传递Key，避免Key进入URL日志）"""
         try:
-            provider = request.args.get('provider')
-            api_key = request.args.get('api_key')
+            body = request.get_json(silent=True) or {} if request.method == 'POST' else {}
+            provider = body.get('provider') or request.args.get('provider')
+            api_key = (
+                body.get('api_key')
+                or request.headers.get('X-AI-Api-Key')
+                or request.args.get('api_key')
+            )
             
             if not provider:
                 return jsonify({'success': False, 'error': '缺少provider参数'}), 400
@@ -896,7 +933,16 @@ def register_routes(app):
         job = get_debate_job(db, job_id)
         return True if (job and job.canceled) else False
 
-    def _run_debate_job(job_id, code_str, agent_ids, analysis_rounds, debate_rounds, override_api_key=None):
+    def _run_debate_job(
+        job_id,
+        code_str,
+        agent_ids,
+        analysis_rounds,
+        debate_rounds,
+        override_api_key=None,
+        override_provider=None,
+        override_model=None,
+    ):
         db = SessionLocal()
         try:
             _update_debate_job(db, job_id, status='running', progress=5)
@@ -947,12 +993,11 @@ def register_routes(app):
             }
 
             def resolve_agent_config(agent):
-                provider = agent.ai_provider or get_config(db, 'default_ai_provider', 'openai')
-                # 移动端可以通过override_api_key传入专属Key，优先使用；否则退回到服务器配置
+                provider = override_provider or agent.ai_provider or get_config(db, 'default_ai_provider', 'openai')
                 api_key = override_api_key or get_config(db, f'{provider}_api_key')
                 if not api_key:
-                    raise ValueError(f'未配置{provider} API Key')
-                model = agent.model or get_config(db, f'{provider}_model', default_model_map.get(provider, 'gpt-3.5-turbo'))
+                    raise ValueError(f'未配置{provider} API Key（请在设置页本地配置）')
+                model = override_model or agent.model or get_config(db, f'{provider}_model', default_model_map.get(provider, 'gpt-3.5-turbo'))
                 return provider, api_key, model
 
             steps = []
@@ -1084,11 +1129,11 @@ def register_routes(app):
                         _update_debate_job(db, job_id, steps=steps, progress=progress)
 
             # 资深操作员记录与最终报告
-            operator_provider = get_config(db, 'default_ai_provider', 'openai')
+            operator_provider = override_provider or get_config(db, 'default_ai_provider', 'openai')
             operator_api_key = override_api_key or get_config(db, f'{operator_provider}_api_key')
             if not operator_api_key:
-                raise ValueError(f'未配置{operator_provider} API Key')
-            operator_model = get_config(db, f'{operator_provider}_model', default_model_map.get(operator_provider, 'gpt-3.5-turbo'))
+                raise ValueError(f'未配置{operator_provider} API Key（请在设置页本地配置）')
+            operator_model = override_model or get_config(db, f'{operator_provider}_model', default_model_map.get(operator_provider, 'gpt-3.5-turbo'))
 
             transcript = "\n\n".join([
                 f"[{item['phase']} R{item['round']}] {item['agent_name']}:\n{item['content']}"
@@ -1141,6 +1186,8 @@ def register_routes(app):
         override_api_key=None,
         candidate_context='',
         strategy_profile=None,
+        override_provider=None,
+        override_model=None,
     ):
         db = SessionLocal()
         try:
@@ -1162,12 +1209,12 @@ def register_routes(app):
                 'grok': 'grok-4-0709'
             }
 
-            # 固定裁判，不使用数据库Agent。若提供override_api_key则优先使用。
-            operator_provider = get_config(db, 'default_ai_provider', 'openai')
+            # 固定裁判，不使用数据库Agent。若提供override_api_key/provider/model则优先使用。
+            operator_provider = override_provider or get_config(db, 'default_ai_provider', 'openai')
             operator_api_key = override_api_key or get_config(db, f'{operator_provider}_api_key')
             if not operator_api_key:
-                raise ValueError(f'未配置{operator_provider} API Key')
-            operator_model = get_config(db, f'{operator_provider}_model', default_model_map.get(operator_provider, 'gpt-3.5-turbo'))
+                raise ValueError(f'未配置{operator_provider} API Key（请在设置页本地配置）')
+            operator_model = override_model or get_config(db, f'{operator_provider}_model', default_model_map.get(operator_provider, 'gpt-3.5-turbo'))
 
             # 获取多股票数据
             stock_blocks = []
@@ -1202,11 +1249,11 @@ def register_routes(app):
             score_context = f"{market_regime_context}\n\n{strategy_brief}\n\n"
 
             def resolve_agent_config(agent):
-                provider = agent.ai_provider or get_config(db, 'default_ai_provider', 'openai')
+                provider = override_provider or agent.ai_provider or get_config(db, 'default_ai_provider', 'openai')
                 api_key = override_api_key or get_config(db, f'{provider}_api_key')
                 if not api_key:
-                    raise ValueError(f'未配置{provider} API Key')
-                model = agent.model or get_config(db, f'{provider}_model', default_model_map.get(provider, 'gpt-3.5-turbo'))
+                    raise ValueError(f'未配置{provider} API Key（请在设置页本地配置）')
+                model = override_model or agent.model or get_config(db, f'{provider}_model', default_model_map.get(provider, 'gpt-3.5-turbo'))
                 return provider, api_key, model
 
             steps = []
@@ -1380,7 +1427,13 @@ def register_routes(app):
         finally:
             db.close()
 
-    def _run_portfolio_analysis_job(job_id, agent_ids, override_api_key=None):
+    def _run_portfolio_analysis_job(
+        job_id,
+        agent_ids,
+        override_api_key=None,
+        override_provider=None,
+        override_model=None,
+    ):
         db = SessionLocal()
         try:
             _update_debate_job(db, job_id, status='running', progress=5)
@@ -1432,11 +1485,11 @@ def register_routes(app):
             }
 
             def resolve_agent_config(agent):
-                provider = agent.ai_provider or get_config(db, 'default_ai_provider', 'openai')
+                provider = override_provider or agent.ai_provider or get_config(db, 'default_ai_provider', 'openai')
                 api_key = override_api_key or get_config(db, f'{provider}_api_key')
                 if not api_key:
-                    raise ValueError(f'未配置{provider} API Key')
-                model = agent.model or get_config(
+                    raise ValueError(f'未配置{provider} API Key（请在设置页本地配置）')
+                model = override_model or agent.model or get_config(
                     db,
                     f'{provider}_model',
                     default_model_map.get(provider, 'gpt-3.5-turbo'),
@@ -1494,11 +1547,11 @@ def register_routes(app):
             transcript = '\n\n'.join(
                 f"{step['agent_name']}:\n{step['content']}" for step in steps
             )
-            operator_provider = get_config(db, 'default_ai_provider', 'openai')
+            operator_provider = override_provider or get_config(db, 'default_ai_provider', 'openai')
             operator_api_key = override_api_key or get_config(db, f'{operator_provider}_api_key')
             if not operator_api_key:
-                raise ValueError(f'未配置{operator_provider} API Key')
-            operator_model = get_config(
+                raise ValueError(f'未配置{operator_provider} API Key（请在设置页本地配置）')
+            operator_model = override_model or get_config(
                 db,
                 f'{operator_provider}_model',
                 default_model_map.get(operator_provider, 'gpt-3.5-turbo'),
@@ -1551,7 +1604,7 @@ def register_routes(app):
         try:
             body = request.get_json(silent=True) or {}
             agent_ids = body.get('agent_ids') or []
-            override_api_key = body.get('override_api_key')
+            override_api_key, override_provider, override_model = _extract_ai_overrides(body)
             if not isinstance(agent_ids, list) or len(agent_ids) < 2:
                 return jsonify({'success': False, 'error': '至少选择2个Agent'}), 400
 
@@ -1578,7 +1631,7 @@ def register_routes(app):
 
             threading.Thread(
                 target=_run_portfolio_analysis_job,
-                args=(job_id, agent_ids, override_api_key),
+                args=(job_id, agent_ids, override_api_key, override_provider, override_model),
                 daemon=True,
             ).start()
             return jsonify({'success': True, 'data': {'job_id': job_id, 'name': job_name}})
@@ -1597,7 +1650,7 @@ def register_routes(app):
             agent_ids = data.get('agent_ids', [])
             analysis_rounds = int(data.get('analysis_rounds', 3))
             debate_rounds = int(data.get('debate_rounds', 3))
-            override_api_key = data.get('override_api_key')  # 可选：来自移动端的用户Key
+            override_api_key, override_provider, override_model = _extract_ai_overrides(data)
 
             if not isinstance(agent_ids, list) or len(agent_ids) < 2:
                 return jsonify({'success': False, 'error': '至少需要选择2个Agent参与辩论'}), 400
@@ -1619,7 +1672,16 @@ def register_routes(app):
 
             thread = threading.Thread(
                 target=_run_debate_job,
-                args=(job_id, code_str, agent_ids, analysis_rounds, debate_rounds, override_api_key),
+                args=(
+                    job_id,
+                    code_str,
+                    agent_ids,
+                    analysis_rounds,
+                    debate_rounds,
+                    override_api_key,
+                    override_provider,
+                    override_model,
+                ),
                 daemon=True
             )
             thread.start()
@@ -1639,7 +1701,7 @@ def register_routes(app):
             agent_ids = data.get('agent_ids', [])
             analysis_rounds = int(data.get('analysis_rounds', 2))
             debate_rounds = int(data.get('debate_rounds', 1))
-            override_api_key = data.get('override_api_key')
+            override_api_key, override_provider, override_model = _extract_ai_overrides(data)
             candidate_context = str(data.get('candidate_context') or '')[:12000]
             strategy_profile = data.get('strategy_profile')
             if strategy_profile is not None and not isinstance(strategy_profile, dict):
@@ -1689,6 +1751,8 @@ def register_routes(app):
                     override_api_key,
                     candidate_context,
                     strategy_profile,
+                    override_provider,
+                    override_model,
                 ),
                 daemon=True
             )
@@ -1789,6 +1853,7 @@ def register_routes(app):
             agent_ids = data.get('agent_ids', [])
             analysis_rounds = int(data.get('analysis_rounds', 3))
             debate_rounds = int(data.get('debate_rounds', 3))
+            override_api_key, override_provider, override_model = _extract_ai_overrides(data)
 
             if not isinstance(agent_ids, list) or len(agent_ids) < 2:
                 return jsonify({'success': False, 'error': '至少需要选择2个Agent参与辩论'}), 400
@@ -1817,11 +1882,11 @@ def register_routes(app):
             }
 
             def resolve_agent_config(agent):
-                provider = agent.ai_provider or get_config(db, 'default_ai_provider', 'openai')
-                api_key = get_config(db, f'{provider}_api_key')
+                provider = override_provider or agent.ai_provider or get_config(db, 'default_ai_provider', 'openai')
+                api_key = override_api_key or get_config(db, f'{provider}_api_key')
                 if not api_key:
-                    raise ValueError(f'未配置{provider} API Key')
-                model = agent.model or get_config(db, f'{provider}_model', default_model_map.get(provider, 'gpt-3.5-turbo'))
+                    raise ValueError(f'未配置{provider} API Key（请在设置页本地配置）')
+                model = override_model or agent.model or get_config(db, f'{provider}_model', default_model_map.get(provider, 'gpt-3.5-turbo'))
                 return provider, api_key, model
 
             steps = []
@@ -1901,11 +1966,11 @@ def register_routes(app):
                     steps.append(item)
 
             # 资深操作员记录与最终报告
-            operator_provider = get_config(db, 'default_ai_provider', 'openai')
-            operator_api_key = get_config(db, f'{operator_provider}_api_key')
+            operator_provider = override_provider or get_config(db, 'default_ai_provider', 'openai')
+            operator_api_key = override_api_key or get_config(db, f'{operator_provider}_api_key')
             if not operator_api_key:
-                return jsonify({'success': False, 'error': f'未配置{operator_provider} API Key'}), 400
-            operator_model = get_config(db, f'{operator_provider}_model', default_model_map.get(operator_provider, 'gpt-3.5-turbo'))
+                return jsonify({'success': False, 'error': f'未配置{operator_provider} API Key（请在设置页本地配置）'}), 400
+            operator_model = override_model or get_config(db, f'{operator_provider}_model', default_model_map.get(operator_provider, 'gpt-3.5-turbo'))
 
             transcript = "\n\n".join([
                 f"[{item['phase']} R{item['round']}] {item['agent_name']}:\n{item['content']}"
@@ -1954,7 +2019,7 @@ def register_routes(app):
             data = request.json
             agent_id = data.get('agent_id')
             use_cache = data.get('use_cache', True)
-            override_api_key = data.get('override_api_key')
+            override_api_key, override_provider, override_model = _extract_ai_overrides(data)
             
             # 获取Agent配置
             agent = get_agent(db, agent_id)
@@ -1975,14 +2040,14 @@ def register_routes(app):
                         'cached': True
                     })
             
-            # 获取AI配置：移动端可通过override_api_key传入专属Key
-            ai_provider = agent.ai_provider or get_config(db, 'default_ai_provider', 'openai')
+            # 获取AI配置：支持浏览器本地Key透传（不写数据库）
+            ai_provider = override_provider or agent.ai_provider or get_config(db, 'default_ai_provider', 'openai')
             api_key_key = f'{ai_provider}_api_key'
             api_key = override_api_key or get_config(db, api_key_key)
             if not api_key:
-                return jsonify({'success': False, 'error': f'未配置{ai_provider} API Key'}), 400
+                return jsonify({'success': False, 'error': f'未配置{ai_provider} API Key（请在设置页本地配置）'}), 400
 
-            model = agent.model or get_config(db, f'{ai_provider}_model', 'gpt-3.5-turbo')
+            model = override_model or agent.model or get_config(db, f'{ai_provider}_model', 'gpt-3.5-turbo')
             
             # 获取股票数据
             print(f"[API] 获取股票数据: {code_str}")

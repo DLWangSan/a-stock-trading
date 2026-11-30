@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { useLocation, useSearchParams } from 'react-router-dom';
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { stockAPI } from '../services/api';
 import type { DebateJobStatus, DebateStep, StockComprehensive, StockRealtime } from '../services/api';
@@ -8,6 +8,7 @@ import DOMPurify from 'dompurify';
 
 export default function AIDebate() {
   const location = useLocation();
+  const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const codeFromQuery = searchParams.get('code') || '';
   const jobIdFromQuery = searchParams.get('job_id') || searchParams.get('jobId') || '';
@@ -141,7 +142,7 @@ export default function AIDebate() {
   const handleDelete = async () => {
     if (!jobId) return;
     await stockAPI.deleteDebateJob(jobId);
-    window.location.href = '/';
+    navigate('/');
   };
 
   return (

@@ -21,21 +21,14 @@
 
 ## 核心能力
 
-- **多 Agent 协同辩论**：技术、资金、基本面、舆情、行业、看多和看空等专家
-  基于同一份证据独立分析，再由操作员模型汇总最终报告。
-- **双策略选股**：保留首板强势股策略，新增独立的全市场四灯共振策略。
-- **完整持仓管理**：记录现金、仓位上限、交易风格、成本、可卖数量、目标价、
-  止损价和持仓逻辑。
-- **一键分析全部持仓**：综合账户仓位、全部持仓走势与盈亏、市场宽度、主要指数
-  和市场情绪，给出按优先级排序的操作方案。
-- **明确的操作输出**：支持买入、卖出、持有、调仓、做 T、止损、止盈以及
-  `NO TRADE`，不强制生成交易。
-- **信号留存与验证**：保存策略快照，支持早盘到下午、下午到下一交易日的收益验证。
-- **A 股数据链路**：覆盖实时行情、分时与日 K、技术指标、资金流、基本面、
-  行业对比、新闻和社区舆情。
-- **多模型支持**：可配置 OpenAI、DeepSeek、通义千问、Gemini、SiliconFlow
-  以及 Grok 兼容服务。
-- **飞书机器人**：可通过自建应用机器人指令触发完整的策略筛选与多股辩论流程。
+- **多 Agent 角色化辩论**：包含缠论结构、技术、资金、基本面、舆情、行业、看多、看空与做 T 专家，按职责分发上下文，并在辩论轮执行三段式结构化质询（核心共识 / 关键反驳 / 立场与置信度），在市场退潮期支持明确输出 `NO TRADE / 空仓观望`。
+- **缠论多周期共振引擎（`chan_engine.py` & `chan_strategy.py`）**：确定性实现 K 线包含处理、顶底分型、严格笔划分、三笔中枢 `[ZD, ZG]`、MACD 面积背驰与日线+30m `1B/2B/3B` 信号评估，并在前端 K 线图叠加中枢与笔连线。
+- **A 股市场情绪周期引擎（`market_regime.py`）**：实时追踪三大指数 MA20 位置、样本涨跌比、涨停/跌停/炸板率、最高连板与主线板块，识别 `冰点待修 / 修复启动 / 主升共振 / 分歧震荡 / 退潮防御` 并动态控仓。
+- **四套量化选股策略 + 历史回测**：涵盖缠论多周期共振（3–10 日）、四灯共振（1–5 日）、早盘强势股接力（1–3 日）与尾盘隔夜超短，并内置严格遵循 A 股 `T+1`、100 股整手与双边税费的 `backtest_engine.py` 历史回测面板。
+- **完整持仓与 T+1 账本**：支持买入/加仓/卖出记账、跨日 `T+1` 可卖数量自动解冻、单票与总仓位校验及一键全账户体检。
+- **高可用 A 股数据链路**：前复权（`fqt=1`）日线与分钟线、腾讯/新浪/东财多源实时行情容错、东财分时走势、Wilder RSI 与 ATR14、资金流、基本面、行业对比与股吧舆情。
+- **浏览器本地 AI Key 隐私模式（BYOK）**：AI 服务商、模型与 API Key 仅保存在当前浏览器 `localStorage`，发起请求时在内存中透传，**不会写入服务器数据库**。
+- **多模型支持与飞书集成**：兼容 OpenAI、DeepSeek、通义千问、Gemini、SiliconFlow、Grok，支持飞书机器人指令流水线。
 
 ## TradingAgents 多智能体投研架构
 
@@ -148,19 +141,24 @@ Tushare 备用数据；两个外部历史源都不可用时，本地逐日累计
 ```text
 .
 ├── api_server.py                  # Flask 服务入口
-├── api_routes.py                  # 行情、策略和 AI 任务 API
-├── portfolio_routes.py            # 账户与持仓 API
+├── api_routes.py                  # 行情、缠论、情绪周期、回测、策略和 AI 任务 API
+├── portfolio_routes.py            # 账户、买卖交易与持仓 API
+├── chan_engine.py                 # 缠论分型、笔、中枢与MACD面积背驰算子
+├── chan_strategy.py               # 日线+30m缠论多周期共振策略
+├── market_regime.py               # A股市场情绪周期、宽度与涨跌停生态
+├── backtest_engine.py             # 遵循T+1与整手税费的历史回测引擎
 ├── four_lights_strategy.py        # 四灯全市场策略
+├── overnight_strategy.py          # 尾盘隔夜超短策略
 ├── strategy_scorer.py             # 强势股量化评分
 ├── strategy_signal_service.py     # 策略信号保存与验证
 ├── market_context_service.py      # 市场情绪快照
 ├── pipeline_feishu.py             # 飞书指令触发流水线
-├── data_fetchers.py               # 公开数据源适配
-├── technical_indicators.py        # 技术指标计算
+├── data_fetchers.py               # 腾讯/东财/新浪多源行情适配
+├── technical_indicators.py        # Wilder RSI、ATR14、MACD、均线及盘中对齐
 ├── models.py                      # SQLite 模型与轻量迁移
 ├── docs/
 │   └── feishu_setup.md
-└── stock_frontend/                # React + TypeScript + Vite 前端
+└── stock_frontend/                # React + TypeScript + Vite 前端（支持 VITE_BASE_PATH）
 ```
 
 ## 快速启动
@@ -187,11 +185,19 @@ npm run dev
 
 Vite 开发服务器默认运行在 `http://localhost:5173`。
 
-### 3. AI 配置
+### 3. AI 配置（浏览器本地存储，不落盘服务器）
 
-进入网页端“设置”，配置至少一个支持的服务商、API Key 和模型。启动辩论前至少
-启用两个 Agent。系统默认选择五个互补核心 Agent，用户也可以选择更多 Agent 进行
-更深入的分析。
+进入网页端“设置”，选择支持的服务商并填入 API Key 与模型。默认启用**本地密钥模式**：
+API Key 与模型选择**仅保存在当前浏览器的 `localStorage`** 中，发起 AI 分析时随请求在内存中透传，不会写入服务器 SQLite 数据库。启动辩论前至少启用两个 Agent（默认已内置包括“缠论结构Agent”在内的核心角色组合）。
+
+### 4. 二级目录前端打包（可选）
+
+若将前端构建后部署在 Nginx 二级目录（如 `/web/`）下与后端同域提供服务：
+
+```bash
+cd stock_frontend
+VITE_BASE_PATH=/web/ npm run build
+```
 
 可选环境变量：
 
@@ -222,10 +228,17 @@ TUSHARE_TOKEN=your_tushare_token
 
 ## 主要 API
 
+- `GET /api/market/regime`：当前 A 股情绪周期、市场宽度与涨跌停生态
+- `GET /api/chan/<code>`：个股日线+30m 缠论中枢、笔序列与信号
+- `POST /api/strategy/chan/scan`：执行缠论多周期共振扫描
+- `GET /api/strategy/chan/history`：缠论策略历史信号与验证
+- `POST /api/strategy/backtest`：执行基于 T+1 与真实税费的历史回测
 - `GET /api/strategy/strong_stocks`：强势股评分结果
 - `POST /api/strategy/four_lights/scan`：执行四灯扫描
 - `GET /api/strategy/four_lights/history`：信号历史与验证
-- `GET /api/portfolio`：账户与持仓快照
+- `POST /api/strategy/overnight/scan`：执行尾盘隔夜超短扫描
+- `GET /api/portfolio`：账户与持仓快照（含跨日 T+1 自动解冻）
+- `POST /api/portfolio/buy` / `POST /api/portfolio/positions/<id>/sell`：买入与卖出记账
 - `POST /api/portfolio/analyze`：一键账户级分析
 - `POST /api/ai/debate/start/<code>`：单股辩论
 - `POST /api/ai/debate/start_multi`：多股对比辩论
