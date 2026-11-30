@@ -42,6 +42,24 @@ def _chan_entry_signal(window_df: pd.DataFrame, signal_mode: str = '2b_3b') -> O
     sig = ev.get('primary_signal')
     if sig not in allowed:
         return None
+
+    # 量比过滤：当日成交量 >= 20日均量的 65%（排除死量无人接盘）
+    if len(window_df) >= 21:
+        avg_vol = float(window_df['volume'].iloc[-21:-1].mean())
+        cur_vol = float(window_df['volume'].iloc[-1])
+        if avg_vol > 0 and cur_vol < avg_vol * 0.65:
+            return None  # 量能萎缩严重，跳过入场
+
+    # 中枢位置过滤：2B/3B/3B_FORMING 信号在中枢下方不入场
+    pos_vs_zs = ev.get('position_vs_zs', '')
+    if sig in {'2B', '3B', '3B_FORMING'} and pos_vs_zs == 'below_zd':
+        return None  # 在下降中枢下方不追买点
+
+    # 盈亏比过滤：有计算结果时，要求 >= 0.9
+    rr = ev.get('risk_reward_ratio')
+    if rr is not None and float(rr) < 0.9:
+        return None
+
     return {
         'signal': sig,
         'stop_loss': ev.get('stop_loss_ref'),

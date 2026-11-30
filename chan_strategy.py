@@ -126,12 +126,12 @@ def _analyze_chan_candidate(
             '3B': 38.0,
             '2B': 35.0,
             '3B_FORMING': 33.0,
-            '1B': 28.0,
+            '1B': 16.0,          # 降权：底背驰试错性质，不应与2B/3B同等权重
             'ZS_SUPPORT': 24.0,
             '30m_3B': 30.0,
             '30m_2B': 28.0,
             '30m_3B_FORMING': 26.0,
-            '30m_1B': 23.0,
+            '30m_1B': 14.0,      # 次级别1B更不确定，降权
             '30m_ZS_SUPPORT': 20.0,
         }
         struct_score = sig_score_map.get(chan_signal, 10.0)
@@ -194,6 +194,17 @@ def _analyze_chan_candidate(
             reward_pct = (target_ref - close) / close
             if risk_pct > 0:
                 risk_reward_ratio = round(reward_pct / risk_pct, 2)
+
+        # 盈亏比过低时扣分并提示风险（盈亏比< 1.2 扣 15 分；< 1.0 扣 25 分）
+        if risk_reward_ratio is not None:
+            if risk_reward_ratio < 1.0:
+                struct_score = max(0.0, struct_score - 25.0)
+                score = max(0.0, score - 10.0)
+                risks.append(f'盈亏比极低({risk_reward_ratio:.2f})，风险报酬严重不对称，不建议操作')
+            elif risk_reward_ratio < 1.2:
+                struct_score = max(0.0, struct_score - 15.0)
+                score = max(0.0, score - 5.0)
+                risks.append(f'盈亏比偏低({risk_reward_ratio:.2f})，风险报酬不对称，建议等待更好入场点')
 
         details.update({
             'chan_signal': chan_signal,
@@ -272,6 +283,7 @@ def _analyze_chan_candidate(
         and checks['no_top_risk']
         and score >= 68.0
         and regime_code != 'ebb_tide'
+        and (risk_reward_ratio is None or risk_reward_ratio >= 1.0)  # 盈亏比门槛
     )
 
     entry_zone = details.get('entry_zone')

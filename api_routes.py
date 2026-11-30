@@ -1650,6 +1650,16 @@ def register_routes(app):
             if not isinstance(agent_ids, list) or len(agent_ids) < 2:
                 return jsonify({'success': False, 'error': '至少选择2个Agent'}), 400
 
+            # 前置校验：确保AI Key已配置
+            db_check = SessionLocal()
+            try:
+                _chk_provider = override_provider or get_config(db_check, 'default_ai_provider', 'openai')
+                _chk_key = override_api_key or get_config(db_check, f'{_chk_provider}_api_key')
+                if not _chk_key:
+                    return jsonify({'success': False, 'error': f'未配置{_chk_provider} API Key，请在设置页配置或通过浏览器传入Key'}), 400
+            finally:
+                db_check.close()
+
             db = SessionLocal()
             try:
                 positions = db.query(Position).all()
@@ -1696,6 +1706,16 @@ def register_routes(app):
 
             if not isinstance(agent_ids, list) or len(agent_ids) < 2:
                 return jsonify({'success': False, 'error': '至少需要选择2个Agent参与辩论'}), 400
+
+            # 前置校验：确保AI Key已配置
+            _db_key_check = next(get_db())
+            try:
+                _chk_provider2 = override_provider or get_config(_db_key_check, 'default_ai_provider', 'openai')
+                _chk_key2 = override_api_key or get_config(_db_key_check, f'{_chk_provider2}_api_key')
+                if not _chk_key2:
+                    return jsonify({'success': False, 'error': f'未配置{_chk_provider2} API Key，请在设置页配置或通过浏览器传入Key'}), 400
+            finally:
+                _db_key_check.close()
 
             job_id = str(uuid.uuid4())
             # 生成任务名称：股票名 + 日期
@@ -1761,6 +1781,16 @@ def register_routes(app):
             codes = [str(c).strip() for c in codes if str(c).strip()]
             if not all(code.isdigit() and len(code) == 6 for code in codes):
                 return jsonify({'success': False, 'error': '股票代码格式错误'}), 400
+
+            # 前置校验：确保AI Key已配置
+            _db_key_check3 = next(get_db())
+            try:
+                _chk_provider3 = override_provider or get_config(_db_key_check3, 'default_ai_provider', 'openai')
+                _chk_key3 = override_api_key or get_config(_db_key_check3, f'{_chk_provider3}_api_key')
+                if not _chk_key3:
+                    return jsonify({'success': False, 'error': f'未配置{_chk_provider3} API Key，请在设置页配置或通过浏览器传入Key'}), 400
+            finally:
+                _db_key_check3.close()
 
             job_id = str(uuid.uuid4())
             strategy_label = strategy_profile.get('label') or '通用多选一'

@@ -481,7 +481,10 @@ def evaluate_chan_signals(
     # 4) 一买 / 一卖（背驰驱动，且要求刚进入止跌/拐头窗口）
     if divergence.get('bullish_divergence'):
         signals.append('1B')
-        if primary_signal == 'NONE' and bars_since_end <= 5 and turning_up:
+        # 追高保护：当前价不超过背驰低点+10%才允许触发1B主信号
+        _1b_low = last_bi['low'] if last_bi else last_bar_low
+        not_chased_1b = current_price <= _1b_low * 1.10
+        if primary_signal == 'NONE' and bars_since_end <= 5 and turning_up and not_chased_1b:
             primary_signal = '1B'
             signal_strength = 70.0
             if last_bi:
@@ -604,7 +607,7 @@ def analyze_multi_timeframe_chan(
     elif d_sig in buy_signals:
         resonance_type = f'日线{d_sig}主导'
         resonance_score = float(d_eval.get('signal_strength') or 70.0)
-    elif m30_sig in {'3B', '2B', '1B'} and d_eval.get('position_vs_zs') not in {'below_zd'} and d_sig not in sell_signals:
+    elif m30_sig in {'3B', '3B_FORMING', '2B', '1B'} and d_eval.get('position_vs_zs') not in {'below_zd'} and d_sig not in sell_signals:
         resonance_type = f'30分钟{m30_sig}结构买点'
         resonance_score = float(m30_eval.get('signal_strength') or 68.0) * 0.9
     elif d_sig in sell_signals or m30_sig in sell_signals:
