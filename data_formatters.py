@@ -7,8 +7,53 @@ import json
 from datetime import datetime
 
 
-def format_for_ai(data_dict):
-    """格式化数据为AI分析友好的格式"""
+def _format_recent_bars(df, time_col, limit=15, include_indicators=False):
+    """生成近期紧凑K线序列，便于LLM识别形态、缺口、斜率与量价配合。"""
+    if df is None or len(df) == 0:
+        return []
+    tail = df.tail(limit).copy()
+    avg_vol = pd.to_numeric(df['volume'], errors='coerce').tail(20).mean() if 'volume' in df.columns else None
+    lines = []
+    prev_close = None
+    for _, row in tail.iterrows():
+        t_val = row.get(time_col) or row.get('day') or ''
+        if isinstance(t_val, pd.Timestamp):
+            t_str = t_val.strftime('%m-%d %H:%M') if (t_val.hour or t_val.minute) else t_val.strftime('%Y-%m-%d')
+        else:
+            t_str = str(t_val)[:16]
+        o = row.get('open')
+        h = row.get('high')
+        l = row.get('low')
+        c = row.get('close')
+        v = row.get('volume')
+        if pd.isna(c):
+            continue
+        chg = row.get('pct_change')
+        if pd.isna(chg) if chg is not None else True:
+            chg = ((float(c) / float(prev_close) - 1) * 100.0) if (prev_close and prev_close > 0) else None
+        prev_close = float(c)
+        chg_str = f"{chg:+.2f}%" if chg is not None else "--"
+        vr_str = f" 量比{(float(v) / avg_vol):.2f}" if (avg_vol and avg_vol > 0 and pd.notna(v)) else ""
+        extra = ""
+        if include_indicators and pd.notna(row.get('MA5')) and pd.notna(row.get('MA20')):
+            dif = row.get('MACD_DIF')
+            hist = row.get('MACD')
+            extra = (
+                f" MA5={float(row['MA5']):.2f}/MA20={float(row['MA20']):.2f}"
+                + (f" MACD={float(hist):+.3f}" if pd.notna(hist) else "")
+                + (f" DIF={float(dif):+.3f}" if pd.notna(dif) else "")
+            )
+        lines.append(
+            f"  {t_str}: O={float(o):.2f} H={float(h):.2f} L={float(l):.2f} C={float(c):.2f} ({chg_str}){vr_str}{extra}"
+        )
+    return lines
+
+
+def format_for_ai(data_dict, chan_result=None, role=None):
+    """格式化数据为AI分析友好的结构化文本。
+
+    支持可选 `chan_result`（缠论多周期结构）和 `role`（按Agent职责裁剪细节）。
+    """
     if not data_dict:
         return "无数据"
     
@@ -26,88 +71,86 @@ def format_for_ai(data_dict):
         info.append(f"今日最低: {rt.get('low', 'N/A')} 元")
         if rt.get('change_percent') is not None:
             info.append(f"涨跌幅: {rt.get('change_percent'):.2f}%")
-        info.append(f"成交量: {rt.get('volume', 'N/A')} 手")
-        info.append(f"成交额: {rt.get('amount', 'N/A')} 元")
+        if rt.get('volume') is not None:
+            shares = float(rt['volume'])
+            lots = shares / 100.0
+            info.append(f"成交量: {lots:,.0f} 手 ({shares / 10000:.2f} 万股)")
+        else:
+            info.append("成交量: N/A")
+        if rt.get('amount') is not None:
+            info.append(f"成交额: {float(rt['amount']) / 1e8:.3f} 亿元")
         if rt.get('turnover_rate') is not None:
             info.append(f"换手率: {rt.get('turnover_rate'):.2f}%")
         if rt.get('bid1_price'):
-            info.append(f"买一: {rt.get('bid1_price')} 元 ({rt.get('bid1_volume')} 手)")
+            bid1_lots = float(rt.get('bid1_volume') or 0) / 100.0
+            info.append(f"买一: {rt.get('bid1_price')} 元 ({bid1_lots:.0f} 手)")
         if rt.get('ask1_price'):
-            info.append(f"卖一: {rt.get('ask1_price')} 元 ({rt.get('ask1_volume')} 手)")
+            ask1_lots = float(rt.get('ask1_volume') or 0) / 100.0
+            info.append(f"卖一: {rt.get('ask1_price')} 元 ({ask1_lots:.0f} 手)")
         info.append("")
     
     if data_dict.get('timeline') is not None and len(data_dict['timeline']) > 0:
         timeline_df = data_dict['timeline']
-        info.append("【分时数据统计（每分钟）】")
+        info.append("【分时与日内VWAP】")
         info.append(f"数据点数: {len(timeline_df)} 个")
         if 'price' in timeline_df.columns:
-            info.append(f"最高价: {timeline_df['price'].max():.2f} 元")
-            info.append(f"最低价: {timeline_df['price'].min():.2f} 元")
-            info.append(f"平均价: {timeline_df['price'].mean():.2f} 元")
+            p_max = timeline_df['price'].max()
+            p_min = timeline_df['price'].min()
+            p_last = timeline_df['price'].iloc[-1]
+            info.append(f"分时最高: {p_max:.2f} 元, 分时最低: {p_min:.2f} 元, 平均价: {timeline_df['price'].mean():.2f} 元")
+            vwap = None
             if 'volume' in timeline_df.columns and 'amount' in timeline_df.columns:
                 total_amount = timeline_df['amount'].sum()
                 total_volume = timeline_df['volume'].sum()
                 if total_volume > 0:
                     vwap = total_amount / total_volume
-                    info.append(f"VWAP(成交量加权均价): {vwap:.2f} 元")
-            elif 'volume' in timeline_df.columns and 'price' in timeline_df.columns:
+            if (vwap is None or vwap <= 0) and 'volume' in timeline_df.columns and 'price' in timeline_df.columns:
                 total_amount = (timeline_df['price'] * timeline_df['volume']).sum()
                 total_volume = timeline_df['volume'].sum()
                 if total_volume > 0:
                     vwap = total_amount / total_volume
-                    info.append(f"VWAP(成交量加权均价): {vwap:.2f} 元")
+            if vwap and vwap > 0:
+                curr = float((data_dict.get('realtime') or {}).get('current_price') or p_last)
+                dev = (curr / vwap - 1.0) * 100.0
+                info.append(f"VWAP(分时均价): {vwap:.2f} 元 (现价偏离 {dev:+.2f}%)")
         info.append("")
-    
-    if data_dict.get('minute_5') is not None and len(data_dict['minute_5']) > 0:
-        df_5m = data_dict['minute_5']
-        info.append("【5分钟K线统计】")
-        info.append(f"数据条数: {len(df_5m)} 根")
-        if 'close' in df_5m.columns:
-            info.append(f"最新收盘: {df_5m['close'].iloc[-1]:.2f} 元")
-            info.append(f"最高价: {df_5m['high'].max():.2f} 元")
-            info.append(f"最低价: {df_5m['low'].min():.2f} 元")
-        if 'volume' in df_5m.columns:
-            info.append(f"总成交量: {df_5m['volume'].sum():.0f} 手")
-        info.append("")
-    
-    if data_dict.get('minute_15') is not None and len(data_dict['minute_15']) > 0:
-        df_15m = data_dict['minute_15']
-        info.append("【15分钟K线统计】")
-        info.append(f"数据条数: {len(df_15m)} 根")
-        if 'close' in df_15m.columns:
-            info.append(f"最新收盘: {df_15m['close'].iloc[-1]:.2f} 元")
-        info.append("")
-    
-    if data_dict.get('minute_30') is not None and len(data_dict['minute_30']) > 0:
+
+    include_intraday = role in (None, 'technical', 'chan', 'intraday_t', 'ultra_short', 'leader_dip')
+    if include_intraday and data_dict.get('minute_30') is not None and len(data_dict['minute_30']) > 0:
         df_30m = data_dict['minute_30']
-        info.append("【30分钟K线统计】")
-        info.append(f"数据条数: {len(df_30m)} 根")
-        if 'close' in df_30m.columns:
-            info.append(f"最新收盘: {df_30m['close'].iloc[-1]:.2f} 元")
+        info.append("【30分钟K线近期走势（前复权，最近12根）】")
+        info.extend(_format_recent_bars(df_30m, 'datetime', limit=12))
         info.append("")
-    
+
+    if role in ('intraday_t', 'ultra_short', 'leader_dip') and data_dict.get('minute_5') is not None and len(data_dict['minute_5']) > 0:
+        df_5m = data_dict['minute_5']
+        info.append("【5分钟K线近期走势（最近12根）】")
+        info.extend(_format_recent_bars(df_5m, 'datetime', limit=12))
+        info.append("")
+    elif data_dict.get('minute_5') is not None and len(data_dict['minute_5']) > 0:
+        df_5m = data_dict['minute_5']
+        info.append(f"【5分钟K线概览】共{len(df_5m)}根, 最新收盘={df_5m['close'].iloc[-1]:.2f}元, 区间[{df_5m['low'].min():.2f}, {df_5m['high'].max():.2f}]\n")
+
     if data_dict.get('daily') is not None and len(data_dict['daily']) > 0:
         daily_df = data_dict['daily']
-        info.append("【日K线统计（最近240个交易日）】")
-        info.append(f"数据条数: {len(daily_df)} 根")
-        if 'close' in daily_df.columns:
-            info.append(f"最新收盘: {daily_df['close'].iloc[-1]:.2f} 元")
-            info.append(f"最高价: {daily_df['high'].max():.2f} 元")
-            info.append(f"最低价: {daily_df['low'].min():.2f} 元")
-            if len(daily_df) >= 2:
-                change = (daily_df['close'].iloc[-1] - daily_df['close'].iloc[-2]) / daily_df['close'].iloc[-2] * 100
-                info.append(f"今日涨跌: {change:.2f}%")
+        info.append("【日K线结构与序列（前复权）】")
+        info.append(
+            f"样本共{len(daily_df)}日, 区间最高={daily_df['high'].max():.2f}元, "
+            f"区间最低={daily_df['low'].min():.2f}元, 最新收盘={daily_df['close'].iloc[-1]:.2f}元"
+        )
+        bar_limit = 18 if role in (None, 'technical', 'chan', 'bull', 'bear', 'review') else 10
+        info.extend(_format_recent_bars(daily_df, 'date', limit=bar_limit, include_indicators=True))
         info.append("")
         
         # 技术指标
         if len(daily_df) > 0:
             latest = daily_df.iloc[-1]
-            info.append("【技术指标分析】")
+            info.append("【最新技术指标快照】")
             
             ma_cols = [col for col in daily_df.columns if col.startswith('MA') and not col.startswith('MACD')]
             if ma_cols:
                 ma_info = []
-                for col in sorted(ma_cols):
+                for col in sorted(ma_cols, key=lambda x: int(x[2:]) if x[2:].isdigit() else 999):
                     if pd.notna(latest[col]):
                         ma_info.append(f"{col}: {latest[col]:.2f}")
                 if ma_info:
@@ -116,7 +159,7 @@ def format_for_ai(data_dict):
             ema_cols = [col for col in daily_df.columns if col.startswith('EMA')]
             if ema_cols:
                 ema_info = []
-                for col in sorted(ema_cols):
+                for col in sorted(ema_cols, key=lambda x: int(x[3:]) if x[3:].isdigit() else 999):
                     if pd.notna(latest[col]):
                         ema_info.append(f"{col}: {latest[col]:.2f}")
                 if ema_info:
@@ -132,7 +175,7 @@ def format_for_ai(data_dict):
             if 'RSI14' in daily_df.columns and pd.notna(latest['RSI14']):
                 rsi = latest['RSI14']
                 rsi_status = "超买" if rsi > 70 else ("超卖" if rsi < 30 else "正常")
-                info.append(f"RSI(14): {rsi:.2f} ({rsi_status})")
+                info.append(f"RSI(14, Wilder): {rsi:.2f} ({rsi_status})")
             
             if 'KDJ_K' in daily_df.columns and pd.notna(latest['KDJ_K']):
                 kdj_k = latest['KDJ_K']
@@ -155,6 +198,13 @@ def format_for_ai(data_dict):
                     else:
                         boll_position = "轨道内"
                 info.append(f"布林带: 上轨={boll_upper:.2f}, 中轨={boll_mid:.2f}, 下轨={boll_lower:.2f} ({boll_position})")
+
+            if 'ATR14' in daily_df.columns and pd.notna(latest['ATR14']):
+                atr_pct = latest.get('ATR14_PCT')
+                info.append(
+                    f"ATR(14): {float(latest['ATR14']):.2f} 元"
+                    + (f" (日均波幅 {float(atr_pct):.2f}%)" if pd.notna(atr_pct) else "")
+                )
             
             if 'OBV' in daily_df.columns and pd.notna(latest['OBV']):
                 obv = latest['OBV']
@@ -164,6 +214,26 @@ def format_for_ai(data_dict):
                     info.append(f"OBV: {obv:.0f} ({obv_trend})")
             
             info.append("")
+
+    # 缠论多周期结构摘要
+    chan_obj = chan_result or data_dict.get('chan')
+    if chan_obj is None and data_dict.get('daily') is not None:
+        try:
+            from chan_engine import analyze_multi_timeframe_chan
+            chan_obj = analyze_multi_timeframe_chan(
+                data_dict.get('daily'),
+                data_dict.get('minute_30'),
+                data_dict.get('minute_5') if role in ('intraday_t', 'chan') else None,
+            )
+        except Exception:
+            chan_obj = None
+    if chan_obj is not None:
+        try:
+            from chan_engine import format_chan_for_ai
+            info.append(format_chan_for_ai(chan_obj))
+            info.append("")
+        except Exception:
+            pass
     
     # 板块/行业信息
     if data_dict.get('sector_info') and len(data_dict['sector_info']) > 0:
@@ -358,6 +428,9 @@ def to_json(data_dict):
     
     if 'industry_comparison' in data_dict:
         result['industry_comparison'] = data_dict['industry_comparison']
+
+    if 'chan' in data_dict:
+        result['chan'] = data_dict['chan']
     
     # 添加计数字段
     result['daily_count'] = len(data_dict['daily']) if data_dict.get('daily') is not None else 0

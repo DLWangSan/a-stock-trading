@@ -1,20 +1,21 @@
 import type { Agent } from '../services/api';
 
 export const CORE_AGENT_NAMES = [
+  '缠论结构Agent',
   '技术分析Agent',
   '资金流Agent',
   '行业对比Agent',
-  '舆情Agent',
   '看空Agent',
 ];
 
 export const STRATEGY_AGENT_NAMES: Record<string, string[]> = {
   general: CORE_AGENT_NAMES,
+  chan: CORE_AGENT_NAMES,
   strong: [
+    '龙头分歧低吸Agent',
     '技术分析Agent',
     '资金流Agent',
     '舆情Agent',
-    '行业对比Agent',
     '看空Agent',
   ],
   four_lights: CORE_AGENT_NAMES,
@@ -29,6 +30,7 @@ export const STRATEGY_AGENT_NAMES: Record<string, string[]> = {
 
 export const STRATEGY_LABELS: Record<string, string> = {
   general: '通用多选一',
+  chan: '缠论多周期共振',
   strong: '强势股接力',
   four_lights: '四灯共振短线',
   overnight: '尾盘隔夜超短',

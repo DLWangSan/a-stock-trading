@@ -4,7 +4,17 @@ import { Link, useNavigate } from 'react-router-dom';
 import { useEffect, useRef, useState } from 'react';
 import LoadingSpinner from '../components/LoadingSpinner';
 import { getDefaultAgentIds, STRATEGY_LABELS } from '../utils/agentSelection';
-import type { FourLightsCandidate, FourLightsRun, FourLightsScan, OvernightCandidate, OvernightScan } from '../services/api';
+import type {
+  BacktestResult,
+  ChanCandidate,
+  ChanScan,
+  FourLightsCandidate,
+  FourLightsRun,
+  FourLightsScan,
+  MarketRegime,
+  OvernightCandidate,
+  OvernightScan,
+} from '../services/api';
 
 interface StrongStock {
   code: string;
@@ -49,8 +59,12 @@ const TIME_OPTIONS = [
 ];
 
 export default function Strategy() {
-  const [activeStrategy, setActiveStrategy] = useState<'strong' | 'four_lights' | 'overnight'>('strong');
+  const [activeStrategy, setActiveStrategy] = useState<'chan' | 'strong' | 'four_lights' | 'overnight'>('strong');
   const [limitTime, setLimitTime] = useState('11:30');
+  const [chanSession, setChanSession] = useState<'auto' | 'morning' | 'afternoon'>('auto');
+  const [chanData, setChanData] = useState<ChanScan | null>(null);
+  const [chanScanning, setChanScanning] = useState(false);
+  const [chanError, setChanError] = useState<string | null>(null);
   const [fourLightsSession, setFourLightsSession] = useState<'auto' | 'morning' | 'afternoon'>('auto');
   const [fourLightsData, setFourLightsData] = useState<FourLightsScan | null>(null);
   const [fourLightsScanning, setFourLightsScanning] = useState(false);
@@ -58,6 +72,11 @@ export default function Strategy() {
   const [overnightData, setOvernightData] = useState<OvernightScan | null>(null);
   const [overnightScanning, setOvernightScanning] = useState(false);
   const [overnightError, setOvernightError] = useState<string | null>(null);
+  const [backtestCodes, setBacktestCodes] = useState('600519,000001,300750');
+  const [backtestStrategy, setBacktestStrategy] = useState<'chan' | 'four_lights'>('chan');
+  const [backtestLoading, setBacktestLoading] = useState(false);
+  const [backtestError, setBacktestError] = useState<string | null>(null);
+  const [backtestResult, setBacktestResult] = useState<BacktestResult | null>(null);
   const [selectedCodes, setSelectedCodes] = useState<string[]>([]);
   const [showMultiModal, setShowMultiModal] = useState(false);
   const [selectedAgentIds, setSelectedAgentIds] = useState<number[]>([]);
@@ -68,11 +87,23 @@ export default function Strategy() {
   const navigate = useNavigate();
   const prevShowMultiModalRef = useRef(false);
 
+  const { data: regimeData, refetch: refetchRegime, isFetching: regimeFetching } = useQuery<MarketRegime>({
+    queryKey: ['market-regime'],
+    queryFn: () => stockAPI.getMarketRegime(false),
+    staleTime: 60000,
+  });
+
   const { data, isLoading, error, refetch, isFetching } = useQuery<StrongStocksResponse>({
     queryKey: ['strong-stocks', limitTime],
     queryFn: () => stockAPI.getStrongStocks(limitTime),
     refetchInterval: 60000, // 每分钟刷新一次
     enabled: activeStrategy === 'strong',
+  });
+
+  const { data: chanHistory = [], refetch: refetchChanHistory } = useQuery<FourLightsRun[]>({
+    queryKey: ['chan-history'],
+    queryFn: () => stockAPI.getChanHistory(10),
+    enabled: activeStrategy === 'chan',
   });
 
   const { data: fourLightsHistory = [], refetch: refetchFourLightsHistory } = useQuery<FourLightsRun[]>({
@@ -127,6 +158,48 @@ export default function Strategy() {
     setSelectedCodes((prev) =>
       prev.includes(code) ? prev.filter((c) => c !== code) : [...prev, code]
     );
+  };
+
+  const handleScanChan = async () => {
+    setChanScanning(true);
+    setChanError(null);
+    setSelectedCodes([]);
+    try {
+      const result = await stockAPI.scanChanStrategy(chanSession);
+      setChanData(result);
+      setSelectedCodes(result.stocks.map((stock) => stock.code));
+      await refetchChanHistory();
+      await refetchRegime();
+    } catch (e) {
+      setChanError(e instanceof Error ? e.message : '缠论共振策略扫描失败');
+    } finally {
+      setChanScanning(false);
+    }
+  };
+
+  const handleRunBacktest = async () => {
+    const codes = backtestCodes
+      .split(/[,，\s]+/)
+      .map((s) => s.trim())
+      .filter((s) => /^\d{6}$/.test(s));
+    if (codes.length === 0) {
+      setBacktestError('请输入至少1个6位A股代码');
+      return;
+    }
+    setBacktestLoading(true);
+    setBacktestError(null);
+    try {
+      const res = await stockAPI.runBacktest({
+        codes,
+        strategy: backtestStrategy,
+        days: 180,
+      });
+      setBacktestResult(res);
+    } catch (e) {
+      setBacktestError(e instanceof Error ? e.message : '回测执行失败');
+    } finally {
+      setBacktestLoading(false);
+    }
   };
 
   const handleScanFourLights = async () => {
@@ -200,7 +273,17 @@ export default function Strategy() {
         balanced: { analysisRounds: 2, debateRounds: 1 },
         deep: { analysisRounds: 3, debateRounds: 2 },
       }[multiMode];
-      const candidateContext = activeStrategy === 'four_lights'
+      const candidateContext = activeStrategy === 'chan'
+        ? chanData?.stocks
+          .filter((stock) => selectedCodes.includes(stock.code))
+          .map((stock) => (
+            `${stock.rank}. ${stock.name}(${stock.code})：缠论信号=${stock.chan_signal}，`
+            + `共振=${stock.resonance_type}，评分${stock.score}，`
+            + `中枢[${stock.details.daily_zs_zd ?? '-'}, ${stock.details.daily_zs_zg ?? '-'}]，`
+            + `止损参考=${stock.details.stop_loss_ref ?? '-'}`
+          ))
+          .join('\n')
+        : activeStrategy === 'four_lights'
         ? fourLightsData?.stocks
           .filter((stock) => selectedCodes.includes(stock.code))
           .map((stock) => (
@@ -229,23 +312,29 @@ export default function Strategy() {
         strategy: activeStrategy,
         label: STRATEGY_LABELS[activeStrategy],
         holding_horizon:
-          activeStrategy === 'overnight'
-            ? '隔夜至次日早盘'
-            : activeStrategy === 'four_lights'
-              ? '1至5个交易日'
-              : '1至3个交易日，偏超短接力',
+          activeStrategy === 'chan'
+            ? '3至10个交易日'
+            : activeStrategy === 'overnight'
+              ? '隔夜至次日早盘'
+              : activeStrategy === 'four_lights'
+                ? '1至5个交易日'
+                : '1至3个交易日，偏超短接力',
         entry_window:
-          activeStrategy === 'overnight'
-            ? '更适合14:20后复核执行'
-            : activeStrategy === 'four_lights'
-              ? '三灯以上共振时分批介入'
-              : '确认强势延续后再介入',
+          activeStrategy === 'chan'
+            ? '日线或30分钟二买/三买回踩企稳后分批介入'
+            : activeStrategy === 'overnight'
+              ? '更适合14:20后复核执行'
+              : activeStrategy === 'four_lights'
+                ? '三灯以上共振时分批介入'
+                : '确认强势延续后再介入',
         exit_plan:
-          activeStrategy === 'overnight'
-            ? '次日集合竞价或开盘优先卖出；高开冲高乏力减仓，低开弱势直接止损'
-            : activeStrategy === 'four_lights'
-              ? '达到目标或关键灯熄灭后减仓；最长持有不超过5个交易日'
-              : '次日冲高优先兑现；转弱立刻降仓，不恋战',
+          activeStrategy === 'chan'
+            ? '有效跌破中枢ZG/止损参考位止损；次级别顶背驰或一卖分批止盈'
+            : activeStrategy === 'overnight'
+              ? '次日集合竞价或开盘优先卖出；高开冲高乏力减仓，低开弱势直接止损'
+              : activeStrategy === 'four_lights'
+                ? '达到目标或关键灯熄灭后减仓；最长持有不超过5个交易日'
+                : '次日冲高优先兑现；转弱立刻降仓，不恋战',
         candidate_summary: candidateContext,
       };
       const res = await stockAPI.startMultiSelectDebate(
@@ -269,8 +358,95 @@ export default function Strategy() {
 
   return (
     <div className="px-4 sm:px-6 lg:px-8">
+      {/* A股市场情绪周期看板 */}
+      {regimeData && (
+        <div className={`mb-6 rounded-xl border p-4 shadow-sm ${
+          regimeData.regime_code === 'ebb_tide'
+            ? 'border-red-300 bg-red-50/80 dark:border-red-800 dark:bg-red-900/20'
+            : regimeData.regime_code === 'ice_point'
+              ? 'border-amber-300 bg-amber-50/80 dark:border-amber-800 dark:bg-amber-900/20'
+              : 'border-emerald-200 bg-emerald-50/70 dark:border-emerald-800 dark:bg-emerald-900/20'
+        }`}>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-3">
+              <span className="rounded-full bg-gray-900 px-3 py-1 text-xs font-bold text-white dark:bg-white dark:text-gray-900">
+                情绪周期：{regimeData.regime_label}
+              </span>
+              <span className="text-sm font-medium text-gray-800 dark:text-gray-200">
+                建议总仓位上限：{regimeData.suggested_max_position_pct}% · 接力允许：{regimeData.allow_aggressive_relay ? '是' : '否（避险）'}
+              </span>
+            </div>
+            <button
+              onClick={() => void refetchRegime()}
+              disabled={regimeFetching}
+              className="rounded border border-gray-300 bg-white px-2.5 py-1 text-xs text-gray-700 hover:bg-gray-50 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-200"
+            >
+              {regimeFetching ? '刷新中...' : '刷新情绪'}
+            </button>
+          </div>
+          <div className="mt-2 flex flex-wrap gap-4 text-xs text-gray-600 dark:text-gray-300">
+            <span>涨跌比：{regimeData.breadth.breadth_ratio ?? '--'}（涨{regimeData.breadth.advancers}/跌{regimeData.breadth.decliners}）</span>
+            <span>涨停：{regimeData.limit_stats.limit_up_count ?? '--'} · 跌停：{regimeData.limit_stats.limit_down_count ?? '--'}</span>
+            <span>炸板率：{regimeData.limit_stats.broken_rate_pct != null ? `${regimeData.limit_stats.broken_rate_pct}%` : '--'} · 最高连板：{regimeData.limit_stats.max_consecutive_boards ?? '--'}板</span>
+            {regimeData.top_sectors.length > 0 && (
+              <span>主线：{regimeData.top_sectors.slice(0, 3).map((s) => `${s.industry}(${s.limit_up_count})`).join('、')}</span>
+            )}
+          </div>
+          <p className="mt-1.5 text-xs text-gray-700 dark:text-gray-300">{regimeData.advice}</p>
+        </div>
+      )}
+
       {/* 策略卡片 - 始终显示 */}
-      <div className="mb-6 grid grid-cols-1 gap-6 lg:grid-cols-3">
+      <div className="mb-6 grid grid-cols-1 gap-6 md:grid-cols-2 xl:grid-cols-4">
+        {/* 缠论多周期共振策略 */}
+        <div
+          onClick={() => { setActiveStrategy('chan'); setSelectedCodes([]); }}
+          className={`cursor-pointer rounded-xl bg-gradient-to-br from-emerald-500 to-teal-700 p-6 text-white shadow-lg ring-offset-2 ${
+            activeStrategy === 'chan' ? 'ring-4 ring-emerald-300' : ''
+          }`}
+        >
+          <div className="mb-4 flex items-center justify-between">
+            <div>
+              <h2 className="text-2xl font-bold">缠论多周期共振</h2>
+              <p className="mt-1 text-sm text-emerald-100">日线+30m 二买/三买/底背驰 · 3至10日</p>
+            </div>
+            <div className="text-right">
+              <div className="text-4xl font-bold">{chanData?.count || 0}</div>
+              <div className="text-sm text-emerald-100">结构候选</div>
+            </div>
+          </div>
+          <div className="rounded-lg bg-white/10 p-3">
+            <div className="mb-3 flex flex-wrap gap-2 text-xs">
+              {['三买3B', '二买2B', '底背驰1B', '中枢ZD/ZG'].map((label) => (
+                <span key={label} className="rounded-full bg-white/20 px-2 py-1">{label}</span>
+              ))}
+            </div>
+            <div className="flex items-center gap-2">
+              <select
+                value={chanSession}
+                onChange={(e) => setChanSession(e.target.value as typeof chanSession)}
+                onClick={(e) => e.stopPropagation()}
+                className="rounded-lg border border-white/30 bg-white/20 px-2 py-2 text-xs"
+              >
+                <option value="auto" className="text-gray-900">自动时段</option>
+                <option value="morning" className="text-gray-900">早盘扫描</option>
+                <option value="afternoon" className="text-gray-900">尾盘扫描</option>
+              </select>
+              <button
+                onClick={(e) => { e.stopPropagation(); setActiveStrategy('chan'); void handleScanChan(); }}
+                disabled={chanScanning}
+                className="rounded-lg bg-white px-3 py-2 text-xs font-semibold text-emerald-700 disabled:opacity-60"
+              >
+                {chanScanning ? '扫描中...' : '扫描结构'}
+              </button>
+            </div>
+            {chanData && (
+              <div className="mt-3 text-xs text-emerald-100">
+                可操作 {chanData.actionable_count} 只 · {chanData.validation_target}
+              </div>
+            )}
+          </div>
+        </div>
         {/* 强势股策略 */}
         <div
           onClick={() => { setActiveStrategy('strong'); setSelectedCodes([]); }}
@@ -431,11 +607,13 @@ export default function Strategy() {
       {/* 筛选结果标题和刷新按钮 - 始终显示 */}
       <div className="flex items-center justify-between mb-4">
         <h2 className="text-xl font-semibold text-gray-900 dark:text-white">
-          {activeStrategy === 'strong'
-            ? '强势股筛选结果'
-            : activeStrategy === 'four_lights'
-              ? '四灯共振建议'
-              : '尾盘隔夜建议'}
+          {activeStrategy === 'chan'
+            ? '缠论多周期共振候选'
+            : activeStrategy === 'strong'
+              ? '强势股筛选结果'
+              : activeStrategy === 'four_lights'
+                ? '四灯共振建议'
+                : '尾盘隔夜建议'}
         </h2>
         <div className="flex items-center gap-3">
           {selectedCodes.length >= 2 && (
@@ -448,28 +626,32 @@ export default function Strategy() {
           )}
           <button
             onClick={() => (
-              activeStrategy === 'strong'
-                ? refetch()
-                : activeStrategy === 'four_lights'
-                  ? handleScanFourLights()
-                  : handleScanOvernight()
+              activeStrategy === 'chan'
+                ? handleScanChan()
+                : activeStrategy === 'strong'
+                  ? refetch()
+                  : activeStrategy === 'four_lights'
+                    ? handleScanFourLights()
+                    : handleScanOvernight()
             )}
             disabled={
-              activeStrategy === 'strong'
-                ? isFetching
-                : activeStrategy === 'four_lights'
-                  ? fourLightsScanning
-                  : overnightScanning
+              activeStrategy === 'chan'
+                ? chanScanning
+                : activeStrategy === 'strong'
+                  ? isFetching
+                  : activeStrategy === 'four_lights'
+                    ? fourLightsScanning
+                    : overnightScanning
             }
             className="flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <svg className={`h-5 w-5 ${(
-              activeStrategy === 'strong' ? isFetching : activeStrategy === 'four_lights' ? fourLightsScanning : overnightScanning
+              activeStrategy === 'chan' ? chanScanning : activeStrategy === 'strong' ? isFetching : activeStrategy === 'four_lights' ? fourLightsScanning : overnightScanning
             ) ? 'animate-spin' : ''}`} fill="none" viewBox="0 0 24 24" stroke="currentColor">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
             </svg>
             {(
-              activeStrategy === 'strong' ? isFetching : activeStrategy === 'four_lights' ? fourLightsScanning : overnightScanning
+              activeStrategy === 'chan' ? chanScanning : activeStrategy === 'strong' ? isFetching : activeStrategy === 'four_lights' ? fourLightsScanning : overnightScanning
             )
               ? '扫描中...'
               : activeStrategy === 'strong'
@@ -480,7 +662,19 @@ export default function Strategy() {
       </div>
 
       {/* 股票列表 - 根据状态渲染 */}
-      {activeStrategy === 'strong' ? (isLoading ? (
+      {activeStrategy === 'chan' ? (
+        <ChanResults
+          data={chanData}
+          history={chanHistory}
+          scanning={chanScanning}
+          error={chanError}
+          selectedCodes={selectedCodes}
+          onToggle={toggleSelectCode}
+          onAddWatchlist={handleAddWatchlist}
+          addingMap={addingMap}
+          addedMap={addedMap}
+        />
+      ) : activeStrategy === 'strong' ? (isLoading ? (
         <div className="bg-white dark:bg-gray-800 rounded-lg border border-gray-200 dark:border-gray-700 p-12">
           <div className="flex flex-col items-center justify-center">
             <LoadingSpinner size="large" />
@@ -678,6 +872,109 @@ export default function Strategy() {
         />
       )}
 
+      {/* 轻量级历史回测面板 */}
+      <section className="mt-8 rounded-xl border border-gray-200 bg-white p-5 shadow-sm dark:border-gray-700 dark:bg-gray-800">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-lg font-semibold text-gray-900 dark:text-white">策略历史回测验证（含 T+1 / 整手 / 税费）</h3>
+            <p className="text-xs text-gray-500">基于前复权日线无未来函数逐日回测，检验策略胜率、盈亏比与最大回撤。</p>
+          </div>
+          {selectedCodes.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setBacktestCodes(selectedCodes.join(','))}
+              className="rounded border border-emerald-300 px-3 py-1 text-xs text-emerald-700 dark:border-emerald-700 dark:text-emerald-300"
+            >
+              填入已勾选股票 ({selectedCodes.length})
+            </button>
+          )}
+        </div>
+        <div className="flex flex-wrap items-center gap-3">
+          <input
+            type="text"
+            value={backtestCodes}
+            onChange={(e) => setBacktestCodes(e.target.value)}
+            placeholder="输入6位股票代码，逗号分隔，如 600519,000001,300750"
+            className="min-w-64 flex-1 rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm dark:border-gray-600 dark:bg-gray-700"
+          />
+          <select
+            value={backtestStrategy}
+            onChange={(e) => setBacktestStrategy(e.target.value as 'chan' | 'four_lights')}
+            className="rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm dark:border-gray-600 dark:bg-gray-700"
+          >
+            <option value="chan">缠论二买/三买策略</option>
+            <option value="four_lights">四灯共振策略</option>
+          </select>
+          <button
+            type="button"
+            onClick={() => void handleRunBacktest()}
+            disabled={backtestLoading}
+            className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+          >
+            {backtestLoading ? '回测中...' : '运行180日回测'}
+          </button>
+        </div>
+        {backtestError && <div className="mt-3 text-sm text-red-600">{backtestError}</div>}
+        {backtestResult && (
+          <div className="mt-4 space-y-3">
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
+              <div className="rounded-lg bg-gray-50 p-3 dark:bg-gray-900">
+                <div className="text-xs text-gray-500">交易笔数</div>
+                <div className="text-lg font-bold">{backtestResult.summary.total_trades}</div>
+              </div>
+              <div className="rounded-lg bg-gray-50 p-3 dark:bg-gray-900">
+                <div className="text-xs text-gray-500">胜率</div>
+                <div className="text-lg font-bold text-red-600">{backtestResult.summary.win_rate_pct}%</div>
+              </div>
+              <div className="rounded-lg bg-gray-50 p-3 dark:bg-gray-900">
+                <div className="text-xs text-gray-500">单笔均益</div>
+                <div className="text-lg font-bold">{backtestResult.summary.avg_trade_return_pct}%</div>
+              </div>
+              <div className="rounded-lg bg-gray-50 p-3 dark:bg-gray-900">
+                <div className="text-xs text-gray-500">盈亏比</div>
+                <div className="text-lg font-bold">{backtestResult.summary.profit_factor}</div>
+              </div>
+              <div className="rounded-lg bg-gray-50 p-3 dark:bg-gray-900">
+                <div className="text-xs text-gray-500">最大回撤</div>
+                <div className="text-lg font-bold text-amber-600">{backtestResult.summary.worst_stock_drawdown_pct}%</div>
+              </div>
+            </div>
+            {backtestResult.recent_trades.length > 0 && (
+              <div className="overflow-x-auto text-xs">
+                <table className="min-w-full divide-y divide-gray-200 dark:divide-gray-700">
+                  <thead>
+                    <tr className="text-left text-gray-500">
+                      <th className="py-2 pr-3">代码</th>
+                      <th className="py-2 pr-3">信号</th>
+                      <th className="py-2 pr-3">买入日 / 价</th>
+                      <th className="py-2 pr-3">卖出日 / 价</th>
+                      <th className="py-2 pr-3">持有天数</th>
+                      <th className="py-2 pr-3">净收益</th>
+                      <th className="py-2 pr-3">退出原因</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
+                    {backtestResult.recent_trades.slice(0, 8).map((t, idx) => (
+                      <tr key={`${t.code}-${t.entry_date}-${idx}`}>
+                        <td className="py-1.5 pr-3 font-medium">{t.code}</td>
+                        <td className="py-1.5 pr-3">{t.signal}</td>
+                        <td className="py-1.5 pr-3">{t.entry_date} @ {t.entry_price}</td>
+                        <td className="py-1.5 pr-3">{t.exit_date} @ {t.exit_price}</td>
+                        <td className="py-1.5 pr-3">{t.hold_days}天</td>
+                        <td className={`py-1.5 pr-3 font-semibold ${t.return_pct >= 0 ? 'text-red-600' : 'text-green-600'}`}>
+                          {t.return_pct >= 0 ? '+' : ''}{t.return_pct}%
+                        </td>
+                        <td className="py-1.5 pr-3">{t.reason}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
       {/* 多选一 模态 */}
       {showMultiModal && (
         <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
@@ -815,6 +1112,123 @@ export default function Strategy() {
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+function ChanResults({
+  data,
+  history,
+  scanning,
+  error,
+  selectedCodes,
+  onToggle,
+  onAddWatchlist,
+  addingMap,
+  addedMap,
+}: {
+  data: ChanScan | null;
+  history: FourLightsRun[];
+  scanning: boolean;
+  error: string | null;
+  selectedCodes: string[];
+  onToggle: (code: string) => void;
+  onAddWatchlist: (code: string, name: string) => Promise<void>;
+  addingMap: Record<string, boolean>;
+  addedMap: Record<string, boolean>;
+}) {
+  if (scanning && !data) {
+    return (
+      <div className="rounded-lg border border-gray-200 bg-white p-12 dark:border-gray-700 dark:bg-gray-800">
+        <div className="flex flex-col items-center">
+          <LoadingSpinner size="large" />
+          <p className="mt-4 text-gray-500">正在扫描全市场并划分日线+30m缠论中枢与买卖点...</p>
+        </div>
+      </div>
+    );
+  }
+  if (error) {
+    return <div className="rounded-lg border border-red-200 bg-red-50 p-4 text-red-700">{error}</div>;
+  }
+  if (!data) {
+    return (
+      <div className="rounded-lg border border-dashed border-emerald-300 bg-emerald-50/50 py-14 text-center dark:border-emerald-800 dark:bg-emerald-900/10">
+        <div className="text-lg font-medium text-emerald-800 dark:text-emerald-300">尚未执行缠论共振扫描</div>
+        <p className="mt-2 text-sm text-gray-500">点击上方「扫描结构」，基于日线+30分钟缠论二买/三买/底背驰寻找高盈亏比买点。</p>
+        {history.length > 0 && <SignalHistory history={history} strategy="chan" />}
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-5">
+      <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-800 dark:border-emerald-800 dark:bg-emerald-900/20 dark:text-emerald-200">
+        本次从 {data.universe_count} 只高流动性标的中初筛 {data.preselected_count} 只，选出 {data.count} 只结构候选（其中 {data.actionable_count} 只达到可执行共振标准）。
+        周期：{data.holding_horizon}；{data.validation_target}。
+      </div>
+      <div className="grid gap-4 lg:grid-cols-2">
+        {data.stocks.map((stock: ChanCandidate) => (
+          <article key={stock.code} className="rounded-xl border border-gray-200 bg-white p-5 shadow-sm dark:border-gray-700 dark:bg-gray-800">
+            <div className="flex items-start justify-between gap-3">
+              <label className="flex items-start gap-3">
+                <input
+                  type="checkbox"
+                  checked={selectedCodes.includes(stock.code)}
+                  onChange={() => onToggle(stock.code)}
+                  className="mt-1 rounded"
+                />
+                <span>
+                  <span className="block text-lg font-semibold text-gray-900 dark:text-white">
+                    #{stock.rank} {stock.name} <span className="text-sm text-gray-500">{stock.code}</span>
+                    <span className={`ml-2 rounded-full px-2 py-0.5 text-xs ${
+                      stock.actionable
+                        ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300'
+                        : 'bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300'
+                    }`}>
+                      {stock.chan_signal} · {stock.actionable ? '可操作' : '观察'}
+                    </span>
+                  </span>
+                  <span className="text-sm text-gray-500">
+                    ¥{stock.current_price.toFixed(2)} · {stock.change_percent >= 0 ? '+' : ''}{stock.change_percent.toFixed(2)}%
+                    {' '}· 换手 {stock.turnover_rate.toFixed(2)}% · {stock.resonance_type}
+                  </span>
+                </span>
+              </label>
+              <div className="text-right">
+                <div className="text-2xl font-bold text-emerald-600">{stock.score.toFixed(1)}</div>
+                <div className="text-xs text-gray-500">盈亏比 {stock.details.risk_reward_ratio ?? '--'}</div>
+              </div>
+            </div>
+            <div className="mt-3 text-xs text-gray-600 dark:text-gray-300 space-y-1">
+              <div>
+                日线中枢：[{stock.details.daily_zs_zd ?? '--'}, {stock.details.daily_zs_zg ?? '--'}]
+                {' '}· 30m中枢：[{stock.details.min30_zs_zd ?? '--'}, {stock.details.min30_zs_zg ?? '--'}]
+              </div>
+              <div>
+                止损参考：{stock.details.stop_loss_ref ?? '--'} · 目标参考：{stock.details.target_ref ?? '--'}
+                {' '}· 近20日涨停：{stock.details.recent_limit_days_20d ?? 0}次
+              </div>
+            </div>
+            {stock.score_reasons.length > 0 && (
+              <p className="mt-2 text-xs text-emerald-700 dark:text-emerald-300">亮点：{stock.score_reasons.join('；')}</p>
+            )}
+            {stock.risk_flags.length > 0 && (
+              <p className="mt-1 text-xs text-amber-600">注意：{stock.risk_flags.join('；')}</p>
+            )}
+            <div className="mt-4 flex gap-2">
+              <Link to={`/stock/${stock.code}`} className="rounded bg-blue-600 px-3 py-1.5 text-sm text-white">详情(看中枢图)</Link>
+              <button
+                onClick={() => void onAddWatchlist(stock.code, stock.name)}
+                disabled={addingMap[stock.code] || addedMap[stock.code]}
+                className="rounded bg-emerald-600 px-3 py-1.5 text-sm text-white disabled:opacity-50"
+              >
+                {addedMap[stock.code] ? '已加入' : addingMap[stock.code] ? '加入中' : '加入自选'}
+              </button>
+            </div>
+          </article>
+        ))}
+      </div>
+      <SignalHistory history={history} strategy="chan" />
     </div>
   );
 }
@@ -1124,19 +1538,26 @@ function SignalHistory({
   strategy,
 }: {
   history: FourLightsRun[];
-  strategy: 'four_lights' | 'overnight';
+  strategy: 'chan' | 'four_lights' | 'overnight';
 }) {
   const queryClient = useQueryClient();
   const [deletingRunId, setDeletingRunId] = useState<string | null>(null);
   const [clearing, setClearing] = useState(false);
-  const queryKey = strategy === 'four_lights' ? ['four-lights-history'] : ['overnight-history'];
+  const queryKey =
+    strategy === 'chan'
+      ? ['chan-history']
+      : strategy === 'four_lights'
+        ? ['four-lights-history']
+        : ['overnight-history'];
 
   const handleDelete = async (run: FourLightsRun) => {
     const label = new Date(run.created_at).toLocaleString('zh-CN');
     if (!window.confirm(`确认删除 ${label} 的整次扫描及验证记录吗？`)) return;
     setDeletingRunId(run.run_id);
     try {
-      if (strategy === 'four_lights') {
+      if (strategy === 'chan') {
+        await stockAPI.deleteChanHistory(run.run_id);
+      } else if (strategy === 'four_lights') {
         await stockAPI.deleteFourLightsHistory(run.run_id);
       } else {
         await stockAPI.deleteOvernightHistory(run.run_id);
@@ -1153,7 +1574,9 @@ function SignalHistory({
     if (!window.confirm('确认清空当前策略的全部历史信号与验证记录吗？此操作不可恢复。')) return;
     setClearing(true);
     try {
-      if (strategy === 'four_lights') {
+      if (strategy === 'chan') {
+        await stockAPI.clearChanHistory();
+      } else if (strategy === 'four_lights') {
         await stockAPI.clearFourLightsHistory();
       } else {
         await stockAPI.clearOvernightHistory();

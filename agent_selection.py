@@ -6,20 +6,21 @@ from typing import Iterable, List
 
 
 CORE_AGENT_NAMES = [
+    '缠论结构Agent',
     '技术分析Agent',
     '资金流Agent',
     '行业对比Agent',
-    '舆情Agent',
     '看空Agent',
 ]
 
 STRATEGY_AGENT_NAMES = {
     'general': CORE_AGENT_NAMES,
+    'chan': CORE_AGENT_NAMES,
     'strong': [
+        '龙头分歧低吸Agent',
         '技术分析Agent',
         '资金流Agent',
         '舆情Agent',
-        '行业对比Agent',
         '看空Agent',
     ],
     'four_lights': CORE_AGENT_NAMES,

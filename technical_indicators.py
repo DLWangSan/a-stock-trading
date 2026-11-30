@@ -44,15 +44,36 @@ def calculate_macd(df, fast=12, slow=26, signal=9):
 
 
 def calculate_rsi(df, period=14):
-    """计算RSI相对强弱指标"""
+    """计算RSI相对强弱指标（采用国内行情软件通用的Wilder平滑，并处理除零）。"""
     if df is None or len(df) == 0 or 'close' not in df.columns:
         return df
     df = df.copy()
     delta = df['close'].diff()
-    gain = (delta.where(delta > 0, 0)).rolling(window=period, min_periods=1).mean()
-    loss = (-delta.where(delta < 0, 0)).rolling(window=period, min_periods=1).mean()
-    rs = gain / loss
-    df[f'RSI{period}'] = 100 - (100 / (1 + rs))
+    gain = delta.where(delta > 0, 0.0).ewm(alpha=1.0 / period, min_periods=1, adjust=False).mean()
+    loss = (-delta.where(delta < 0, 0.0)).ewm(alpha=1.0 / period, min_periods=1, adjust=False).mean()
+    rs = gain / loss.replace(0.0, np.nan)
+    rsi = 100.0 - (100.0 / (1.0 + rs))
+    rsi = np.where(loss == 0.0, np.where(gain > 0.0, 100.0, 50.0), rsi)
+    df[f'RSI{period}'] = pd.Series(rsi, index=df.index).fillna(50.0)
+    return df
+
+
+def calculate_atr(df, period=14):
+    """计算真实波幅均值（ATR）及波动率百分比（ATR_PCT）。"""
+    if df is None or len(df) == 0:
+        return df
+    if not {'high', 'low', 'close'}.issubset(df.columns):
+        return df
+    df = df.copy()
+    prev_close = df['close'].shift(1)
+    tr = pd.concat([
+        df['high'] - df['low'],
+        (df['high'] - prev_close).abs(),
+        (df['low'] - prev_close).abs(),
+    ], axis=1).max(axis=1)
+    atr = tr.ewm(alpha=1.0 / period, min_periods=1, adjust=False).mean()
+    df[f'ATR{period}'] = atr
+    df[f'ATR{period}_PCT'] = np.where(df['close'] > 0, atr / df['close'] * 100.0, np.nan)
     return df
 
 
@@ -97,7 +118,7 @@ def calculate_obv(df):
     return df
 
 
-def calculate_indicators(df, indicators=['MA', 'EMA', 'MACD', 'RSI', 'KDJ', 'BOLL', 'OBV']):
+def calculate_indicators(df, indicators=['MA', 'EMA', 'MACD', 'RSI', 'KDJ', 'BOLL', 'OBV', 'ATR']):
     """批量计算技术指标"""
     if df is None or len(df) == 0:
         return df
@@ -116,7 +137,76 @@ def calculate_indicators(df, indicators=['MA', 'EMA', 'MACD', 'RSI', 'KDJ', 'BOL
         result_df = calculate_boll(result_df)
     if 'OBV' in indicators:
         result_df = calculate_obv(result_df)
+    if 'ATR' in indicators:
+        result_df = calculate_atr(result_df, period=14)
     return result_df
+
+
+def align_daily_with_realtime(daily_df, realtime=None, trade_date_str=None):
+    """将实时行情对齐到日线序列末尾，避免盘中K线是否含当日Bar造成指标/均量错位。
+
+    返回 (aligned_df, historical_completed_df)
+    """
+    if daily_df is None or len(daily_df) == 0:
+        return daily_df, daily_df
+    df = daily_df.copy()
+    if 'date' in df.columns:
+        df['_date_str'] = pd.to_datetime(df['date'], errors='coerce').dt.strftime('%Y-%m-%d')
+    elif 'day' in df.columns:
+        df['_date_str'] = df['day'].astype(str).str.slice(0, 10)
+    else:
+        df['_date_str'] = ''
+
+    rt_date = str((realtime or {}).get('date') or trade_date_str or datetime.now().strftime('%Y-%m-%d'))[:10]
+    last_date = str(df['_date_str'].iloc[-1] or '')
+
+    if last_date == rt_date:
+        historical = df.iloc[:-1].drop(columns=['_date_str'], errors='ignore').copy()
+    else:
+        historical = df.drop(columns=['_date_str'], errors='ignore').copy()
+
+    rt_price = (realtime or {}).get('current_price')
+    if rt_price is not None and float(rt_price) > 0:
+        rt_open = float((realtime or {}).get('open') or rt_price)
+        rt_high = float((realtime or {}).get('high') or rt_price)
+        rt_low = float((realtime or {}).get('low') or rt_price)
+        rt_vol = (realtime or {}).get('volume')
+        if last_date == rt_date:
+            idx = df.index[-1]
+            df.at[idx, 'close'] = float(rt_price)
+            if rt_high > 0:
+                df.at[idx, 'high'] = max(float(df.at[idx, 'high'] or rt_high), rt_high)
+            if rt_low > 0:
+                prev_low = float(df.at[idx, 'low'] or rt_low)
+                df.at[idx, 'low'] = min(prev_low, rt_low) if prev_low > 0 else rt_low
+            if rt_vol is not None and float(rt_vol) > 0:
+                df.at[idx, 'volume'] = float(rt_vol)
+        elif rt_date and (not last_date or rt_date > last_date):
+            new_row = {col: np.nan for col in df.columns}
+            new_row.update({
+                'day': rt_date,
+                'date': pd.to_datetime(rt_date, errors='coerce'),
+                'open': rt_open,
+                'high': rt_high,
+                'low': rt_low,
+                'close': float(rt_price),
+                'volume': float(rt_vol) if rt_vol is not None else 0.0,
+            })
+            df = pd.concat([df, pd.DataFrame([new_row])], ignore_index=True)
+
+    aligned = df.drop(columns=['_date_str'], errors='ignore').reset_index(drop=True)
+    return aligned, historical.reset_index(drop=True)
+
+
+def compute_historical_avg_volume(historical_df, window=20):
+    """严格基于已完成的历史交易日计算均量。"""
+    if historical_df is None or len(historical_df) == 0 or 'volume' not in historical_df.columns:
+        return None
+    vols = pd.to_numeric(historical_df['volume'], errors='coerce').dropna()
+    vols = vols[vols > 0]
+    if len(vols) == 0:
+        return None
+    return float(vols.tail(window).mean())
 
 
 # ==================== 数据整合函数 ====================
@@ -190,6 +280,17 @@ def get_comprehensive_data(code):
             turnover_rate = volume / (circulating_shares * 100000000) * 100
             result['realtime']['turnover_rate'] = turnover_rate
             print(f"[API] 计算换手率: {turnover_rate:.2f}% (成交量={volume}股, 流通股本={circulating_shares}亿股)")
+
+    try:
+        from chan_engine import analyze_multi_timeframe_chan
+        if result.get('daily') is not None:
+            result['chan'] = analyze_multi_timeframe_chan(
+                result.get('daily'),
+                result.get('minute_30'),
+                result.get('minute_5'),
+            )
+    except Exception:
+        pass
     
     return result
 
@@ -225,7 +326,7 @@ def get_comprehensive_data_with_indicators(code):
     time.sleep(0.1)
     
     print(f"[API] 获取 {code} 30分钟K线...")
-    result['minute_30'] = get_minute_kline(code, scale=30, datalen=80)
+    result['minute_30'] = get_minute_kline(code, scale=30, datalen=160)
     time.sleep(0.1)
     
     print(f"[API] 获取 {code} 分时数据...")
@@ -236,6 +337,7 @@ def get_comprehensive_data_with_indicators(code):
     daily_df = get_daily_kline(code, count=240)
     if daily_df is not None and len(daily_df) > 0:
         print(f"[API] 计算 {code} 技术指标...")
+        daily_df, _ = align_daily_with_realtime(daily_df, result.get('realtime'))
         daily_df = calculate_indicators(daily_df)
         result['daily'] = daily_df
         
@@ -278,6 +380,11 @@ def get_comprehensive_data_with_indicators(code):
             
             if 'OBV' in daily_df.columns and pd.notna(latest['OBV']):
                 indicators_summary['OBV'] = float(latest['OBV'])
+
+            if 'ATR14' in daily_df.columns and pd.notna(latest['ATR14']):
+                indicators_summary['ATR14'] = float(latest['ATR14'])
+            if 'ATR14_PCT' in daily_df.columns and pd.notna(latest['ATR14_PCT']):
+                indicators_summary['ATR14_PCT'] = float(latest['ATR14_PCT'])
             
             result['indicators'] = indicators_summary
     else:
@@ -313,5 +420,16 @@ def get_comprehensive_data_with_indicators(code):
             turnover_rate = volume / (circulating_shares * 100000000) * 100
             result['realtime']['turnover_rate'] = turnover_rate
             print(f"[API] 计算换手率: {turnover_rate:.2f}% (成交量={volume}股, 流通股本={circulating_shares}亿股)")
+
+    try:
+        from chan_engine import analyze_multi_timeframe_chan
+        if result.get('daily') is not None:
+            result['chan'] = analyze_multi_timeframe_chan(
+                result.get('daily'),
+                result.get('minute_30'),
+                result.get('minute_5'),
+            )
+    except Exception:
+        pass
     
     return result

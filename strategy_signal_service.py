@@ -90,6 +90,10 @@ def save_overnight_run(db, result: dict) -> str:
     return save_strategy_run(db, 'overnight', result)
 
 
+def save_chan_run(db, result: dict) -> str:
+    return save_strategy_run(db, 'chan', result)
+
+
 def _quote_date(realtime: dict) -> date:
     raw = str(realtime.get('date') or '')
     try:

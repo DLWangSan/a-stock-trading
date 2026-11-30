@@ -1,0 +1,347 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""缠论多周期共振策略（日线+30m二买/三买/底背驰 + A股股性/资金/情绪周期过滤）。"""
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from typing import Any, Dict, List, Optional
+
+from chan_engine import analyze_multi_timeframe_chan
+from data_fetchers import get_daily_kline, get_minute_kline
+from four_lights_strategy import (
+    _get_capital_flow,
+    _number,
+    _session_progress,
+    fetch_liquid_a_share_snapshot,
+)
+from market_regime import get_market_regime
+from overnight_strategy import _has_limit_memory
+from technical_indicators import (
+    align_daily_with_realtime,
+    calculate_indicators,
+    compute_historical_avg_volume,
+)
+
+
+def _preselect_chan(rows: List[Dict[str, Any]], limit: int = 35) -> List[Dict[str, Any]]:
+    """初筛流动性充足、未极端透支且非ST退市的候选。"""
+    candidates: List[Dict[str, Any]] = []
+    for row in rows:
+        code = str(row.get('code') or '').zfill(6)
+        name = str(row.get('name') or '')
+        price = _number(row.get('trade'))
+        change = _number(row.get('changepercent'))
+        amount = _number(row.get('amount'))
+        turnover = _number(row.get('turnoverratio'))
+        nmc = _number(row.get('nmc'))
+        if (
+            not code.isdigit()
+            or len(code) != 6
+            or not price
+            or 'ST' in name.upper()
+            or '退' in name
+            or amount is None
+            or amount < 200_000_000
+            or change is None
+            or not (-4.5 <= change <= 8.0)
+            or turnover is None
+            or not (1.2 <= turnover <= 18.0)
+            or (nmc is not None and nmc < 250_000)
+        ):
+            continue
+        # 优先考虑放量换手适中且处于回踩蓄势或温和起涨带的标的
+        pre_score = (
+            min(amount / 150_000_000, 12.0)
+            + max(0.0, 8.0 - abs(change - 1.5) * 1.4)
+            + max(0.0, 8.0 - abs(turnover - 5.5) * 0.7)
+        )
+        candidates.append({
+            'code': code,
+            'name': name,
+            'current_price': price,
+            'change_percent': change,
+            'amount': amount,
+            'volume': _number(row.get('volume')),
+            'turnover_rate': turnover,
+            'circulating_market_cap_wan': nmc,
+            '_pre_score': pre_score,
+        })
+    candidates.sort(key=lambda item: item['_pre_score'], reverse=True)
+    return candidates[:limit]
+
+
+def _analyze_chan_candidate(
+    candidate: Dict[str, Any],
+    now: datetime,
+    regime: Dict[str, Any],
+    local_history: Optional[List[dict]] = None,
+) -> Dict[str, Any]:
+    reasons: List[str] = []
+    risks: List[str] = []
+    details: Dict[str, Any] = {}
+    checks = {
+        'chan_structure': False,
+        'no_top_risk': True,
+        'volume_price': False,
+        'capital_support': False,
+    }
+
+    score = 0.0
+    chan_signal = 'NONE'
+    resonance_type = 'NONE'
+    stop_loss_ref = None
+    target_ref = None
+    risk_reward_ratio = None
+
+    try:
+        daily = get_daily_kline(candidate['code'], count=150)
+        if daily is None or len(daily) < 35:
+            raise ValueError('日K数据不足')
+
+        rt_mock = {
+            'current_price': candidate['current_price'],
+            'volume': candidate.get('volume'),
+            'date': now.strftime('%Y-%m-%d'),
+        }
+        daily, historical_daily = align_daily_with_realtime(daily, rt_mock, trade_date_str=now.strftime('%Y-%m-%d'))
+        daily = calculate_indicators(daily)
+        min30 = get_minute_kline(candidate['code'], scale=30, datalen=160)
+
+        chan = analyze_multi_timeframe_chan(daily, min30_df=min30)
+        res = chan['resonance']
+        d_eval = chan['daily']['evaluation']
+        m30_eval = chan['min30']['evaluation']
+        d_zs = chan['daily'].get('latest_zhongshu')
+        m30_zs = chan['min30'].get('latest_zhongshu')
+
+        chan_signal = d_eval.get('primary_signal') or 'NONE'
+        if chan_signal == 'NONE' and m30_eval.get('primary_signal') in {'3B', '3B_FORMING', '2B', '1B', 'ZS_SUPPORT'}:
+            chan_signal = f"30m_{m30_eval['primary_signal']}"
+        resonance_type = res.get('type') or 'NONE'
+
+        # 1) 缠论结构分（最高 45 分）
+        sig_score_map = {
+            '3B': 38.0,
+            '2B': 35.0,
+            '3B_FORMING': 33.0,
+            '1B': 28.0,
+            'ZS_SUPPORT': 24.0,
+            '30m_3B': 30.0,
+            '30m_2B': 28.0,
+            '30m_3B_FORMING': 26.0,
+            '30m_1B': 23.0,
+            '30m_ZS_SUPPORT': 20.0,
+        }
+        struct_score = sig_score_map.get(chan_signal, 10.0)
+        if res.get('score', 0) >= 85:
+            struct_score += 7.0
+            reasons.append(f"{resonance_type}（多周期结构共振）")
+        elif chan_signal != 'NONE':
+            reasons.append(f"缠论信号: {chan_signal}")
+
+        if d_eval.get('primary_signal') in {'3S', '1S'} or m30_eval.get('primary_signal') in {'3S', '1S'}:
+            checks['no_top_risk'] = False
+            struct_score = max(0.0, struct_score - 22.0)
+            risks.append('存在顶背驰或三卖风险结构')
+
+        checks['chan_structure'] = chan_signal in sig_score_map and checks['no_top_risk']
+        score += min(45.0, struct_score)
+
+        # 2) A股股性与量价配合（最高 25 分）
+        latest = daily.iloc[-1]
+        close = candidate['current_price']
+        ma20 = _number(latest.get('MA20'))
+        atr_pct = _number(latest.get('ATR14_PCT'))
+        avg_volume = compute_historical_avg_volume(historical_daily, window=20)
+        projected_volume = (candidate.get('volume') or 0) / _session_progress(now)
+        projected_vol_ratio = projected_volume / avg_volume if avg_volume else None
+        limit_mem = _has_limit_memory(daily, candidate['code'], lookback=20)
+
+        vp_score = 0.0
+        if ma20 and close >= ma20:
+            vp_score += 8.0
+        else:
+            risks.append('现价未站上日线MA20')
+
+        if projected_vol_ratio is not None:
+            if 0.8 <= projected_vol_ratio <= 2.6:
+                vp_score += 9.0
+                reasons.append(f"量比{projected_vol_ratio:.2f}（健康温和）")
+            elif projected_vol_ratio > 3.5:
+                vp_score += 2.0
+                risks.append('日内放量过急，谨防短期分歧')
+            else:
+                vp_score += 4.0
+
+        if limit_mem['has_memory']:
+            vp_score += 8.0
+            reasons.append(f"近20日有{limit_mem['recent_limit_days']}次涨停股性记忆")
+        else:
+            vp_score += 2.0
+
+        checks['volume_price'] = vp_score >= 16.0
+        score += min(25.0, vp_score)
+
+        # 止损与盈亏比（用缠论中枢/分型低点自动定止损）
+        stop_loss_ref = d_eval.get('stop_loss_ref') or m30_eval.get('stop_loss_ref')
+        target_ref = d_eval.get('target_ref') or m30_eval.get('target_ref')
+        if stop_loss_ref and target_ref and close > stop_loss_ref:
+            risk_pct = (close - stop_loss_ref) / close
+            reward_pct = (target_ref - close) / close
+            if risk_pct > 0:
+                risk_reward_ratio = round(reward_pct / risk_pct, 2)
+
+        details.update({
+            'chan_signal': chan_signal,
+            'resonance_type': resonance_type,
+            'resonance_score': res.get('score'),
+            'daily_position_vs_zs': d_eval.get('position_vs_zs'),
+            'daily_zs_zd': d_zs['zd'] if d_zs else None,
+            'daily_zs_zg': d_zs['zg'] if d_zs else None,
+            'min30_zs_zd': m30_zs['zd'] if m30_zs else None,
+            'min30_zs_zg': m30_zs['zg'] if m30_zs else None,
+            'stop_loss_ref': stop_loss_ref,
+            'target_ref': target_ref,
+            'risk_reward_ratio': risk_reward_ratio,
+            'atr14_pct': round(atr_pct, 2) if atr_pct is not None else None,
+            'projected_volume_ratio': round(projected_vol_ratio, 2) if projected_vol_ratio is not None else None,
+            'recent_limit_days_20d': limit_mem['recent_limit_days'],
+        })
+    except Exception as exc:
+        risks.append(f'缠论计算受限: {str(exc)[:60]}')
+
+    # 3) 主力资金确认（最高 20 分）
+    snapshot_records: List[dict] = []
+    try:
+        flow_data = _get_capital_flow(candidate['code'], local_history)
+        flows = flow_data['history']
+        values = [item.get('main_net_inflow') for item in flows if item.get('main_net_inflow') is not None]
+        cumulative = sum(values) if values else None
+        positive_days = sum(1 for v in values if v > 0)
+        today_inflow = _number(flow_data['today'].get('main_net_inflow'))
+        today_ratio = _number(flow_data['today'].get('main_net_ratio'))
+
+        if cumulative is not None and cumulative > 0 and positive_days >= 2:
+            checks['capital_support'] = True
+            score += 20.0 if positive_days >= 3 else 15.0
+            reasons.append(f"近5日主力净流入{cumulative:.0f}万({positive_days}日为正)")
+        elif today_inflow is not None and today_inflow > 0 and (today_ratio or 0) >= 2.0:
+            checks['capital_support'] = True
+            score += 14.0
+            reasons.append(f"当日主力净流入{today_inflow:.0f}万")
+        else:
+            risks.append('主力资金暂未形成连续流入')
+
+        details['main_net_inflow_5d_wan'] = round(cumulative, 2) if cumulative is not None else None
+        details['main_inflow_positive_days'] = positive_days
+        details['capital_data_source'] = flow_data['source']
+        snapshot_records = [
+            {
+                'code': candidate['code'],
+                'date': item.get('date'),
+                'main_net_inflow': item.get('main_net_inflow'),
+                'main_net_ratio': item.get('main_net_ratio'),
+                'source': flow_data['source'],
+            }
+            for item in flows
+        ]
+    except Exception as exc:
+        risks.append(f'资金获取异常: {str(exc)[:50]}')
+
+    # 4) 情绪周期匹配（最高 10 分）
+    regime_code = regime.get('regime_code', 'divergence')
+    if regime_code in {'bull_rush', 'recovery'}:
+        score += 10.0
+    elif regime_code == 'divergence':
+        score += 6.0
+    elif regime_code == 'ice_point':
+        score += 3.0 if '1B' in chan_signal else 1.0
+        risks.append('市场冰点期，仅建议轻仓试错')
+    else:
+        risks.append('市场退潮期，严格控仓或空仓等待')
+
+    score = round(min(100.0, max(0.0, score)), 1)
+    actionable = (
+        checks['chan_structure']
+        and checks['no_top_risk']
+        and score >= 68.0
+        and regime_code != 'ebb_tide'
+    )
+
+    return {
+        **{key: value for key, value in candidate.items() if not key.startswith('_')},
+        'chan_signal': chan_signal,
+        'resonance_type': resonance_type,
+        'checks': checks,
+        'score': score,
+        'actionable': actionable,
+        'recommended': actionable,
+        'details': details,
+        'score_reasons': reasons[:4],
+        'risk_flags': risks[:4],
+        'holding_horizon': '3至10个交易日',
+        '_capital_snapshots': snapshot_records,
+    }
+
+
+def scan_chan_strategy(
+    session: str = 'auto',
+    top_n: int = 5,
+    local_capital_flows: Optional[Dict[str, List[dict]]] = None,
+) -> dict:
+    """扫描全A股高流动性标的，挖掘缠论多周期二买/三买/底背驰结构机会。"""
+    now = datetime.now()
+    resolved_session = ('morning' if now.hour < 12 else 'afternoon') if session == 'auto' else session
+    if resolved_session not in {'morning', 'afternoon'}:
+        raise ValueError('session 必须是 auto、morning 或 afternoon')
+
+    regime = {}
+    try:
+        regime = get_market_regime()
+    except Exception:
+        regime = {}
+
+    snapshot = fetch_liquid_a_share_snapshot(pages=4)
+    preselected = _preselect_chan(snapshot, limit=35)
+    with ThreadPoolExecutor(max_workers=min(6, len(preselected) or 1)) as executor:
+        analyzed = list(executor.map(
+            lambda item: _analyze_chan_candidate(
+                item,
+                now,
+                regime,
+                (local_capital_flows or {}).get(item['code']),
+            ),
+            preselected,
+        ))
+
+    capital_snapshots = [
+        snap
+        for item in analyzed
+        for snap in item.pop('_capital_snapshots', [])
+    ]
+    analyzed.sort(
+        key=lambda item: (item['actionable'], item['checks']['chan_structure'], item['score']),
+        reverse=True,
+    )
+    candidates = [item for item in analyzed if item['checks']['no_top_risk']][:top_n]
+    if not candidates:
+        candidates = analyzed[:top_n]
+
+    for idx, item in enumerate(candidates, start=1):
+        item['rank'] = idx
+
+    return {
+        'strategy': 'chan',
+        'description': '日线+30m缠论多周期共振（三买主升 / 二买确认 / 底背驰）叠加A股股性与情绪周期过滤',
+        'strategy_style': 'short',
+        'holding_horizon': '3至10个交易日',
+        'session': resolved_session,
+        'scan_time': now.isoformat(),
+        'universe_count': len(snapshot),
+        'preselected_count': len(preselected),
+        'count': len(candidates),
+        'actionable_count': sum(1 for item in candidates if item['actionable']),
+        'market_regime': regime,
+        'stocks': candidates,
+        '_capital_snapshots': capital_snapshots,
+    }

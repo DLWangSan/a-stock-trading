@@ -25,13 +25,21 @@ const emptyForm = {
   notes: '',
 };
 
-const SELL_FEE_RATE = 0.0005;
+const SELL_FEE_RATE = 0.00075;
 const SELL_FEE_MIN = 5;
+const BUY_FEE_RATE = 0.00025;
+const BUY_FEE_MIN = 5;
 const LOT_SIZE = 100;
 
 function money(value?: number | null) {
   if (value == null || Number.isNaN(value)) return '--';
   return value.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+function calcBuyFee(price: number, quantity: number) {
+  const amount = price * quantity;
+  if (!amount || amount <= 0) return 0;
+  return Math.max(amount * BUY_FEE_RATE, BUY_FEE_MIN);
 }
 
 function calcSellFee(price: number, quantity: number) {
@@ -76,6 +84,13 @@ export default function PortfolioPage() {
   const [sellQuantity, setSellQuantity] = useState('');
   const [sellPrice, setSellPrice] = useState('');
   const [selling, setSelling] = useState(false);
+  const [showBuyPanel, setShowBuyPanel] = useState(false);
+  const [buyCode, setBuyCode] = useState('');
+  const [buyName, setBuyName] = useState('');
+  const [buyQuantity, setBuyQuantity] = useState('100');
+  const [buyPrice, setBuyPrice] = useState('');
+  const [buyThesis, setBuyThesis] = useState('');
+  const [buying, setBuying] = useState(false);
 
   const { data, isLoading } = useQuery({
     queryKey: ['portfolio'],
@@ -163,7 +178,7 @@ export default function PortfolioPage() {
     const net = price * quantity - fee;
     if (!window.confirm(
       `确认卖出 ${position.name} ${quantity} 股（${formatLots(quantity)}）？\n`
-      + `成交价 ¥${price.toFixed(3)}，手续费 ¥${fee.toFixed(2)}（万五，最低5元）\n`
+      + `成交价 ¥${price.toFixed(3)}，综合税费 ¥${fee.toFixed(2)}（印花税+佣金约万7.5，最低5元）\n`
       + `预计回笼现金 ¥${net.toFixed(2)}；剩余持仓成本价不变。`,
     )) {
       return;
@@ -185,6 +200,51 @@ export default function PortfolioPage() {
       setError(e instanceof Error ? e.message : '卖出失败');
     } finally {
       setSelling(false);
+    }
+  };
+
+  const submitBuy = async (event: FormEvent) => {
+    event.preventDefault();
+    const qty = Number(buyQuantity);
+    const price = Number(buyPrice);
+    if (!/^\d{6}$/.test(buyCode.trim())) {
+      setError('股票代码必须是6位数字');
+      return;
+    }
+    if (!Number.isInteger(qty) || qty <= 0 || qty % LOT_SIZE !== 0) {
+      setError('买入数量必须是100股（1手）的整数倍');
+      return;
+    }
+    if (!(price > 0)) {
+      setError('买入价格必须大于0');
+      return;
+    }
+    setBuying(true);
+    setError('');
+    try {
+      const res = await stockAPI.buyPosition({
+        code: buyCode.trim(),
+        name: buyName.trim() || undefined,
+        quantity: qty,
+        price,
+        thesis: buyThesis.trim(),
+      });
+      setShowBuyPanel(false);
+      setBuyCode('');
+      setBuyName('');
+      setBuyQuantity('100');
+      setBuyPrice('');
+      setBuyThesis('');
+      await refresh();
+      window.alert(
+        `买入成交：${res.trade.name}(${res.trade.code}) ${res.trade.quantity}股 @ ¥${res.trade.price.toFixed(2)}，`
+        + `扣款 ¥${money(res.trade.total_cash_spent)}（含佣金 ¥${money(res.trade.fee)}），`
+        + `新持仓 ${res.trade.total_quantity}股，今日可卖 ${res.trade.available_quantity}股（T+1锁仓）。`,
+      );
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '买入失败');
+    } finally {
+      setBuying(false);
     }
   };
 
@@ -245,14 +305,50 @@ export default function PortfolioPage() {
             持仓成本、今日可卖数量和交易风格会自动注入 AI 分析。
           </p>
         </div>
-        <button
-          onClick={startPortfolioAnalysis}
-          disabled={analyzingAll || positions.length === 0}
-          className="rounded-lg bg-gradient-to-r from-red-600 to-purple-600 px-5 py-3 font-semibold text-white shadow hover:from-red-700 hover:to-purple-700 disabled:opacity-50"
-        >
-          {analyzingAll ? '正在启动...' : '一键分析全部持仓'}
-        </button>
+        <div className="flex flex-wrap gap-2">
+          <button
+            onClick={() => setShowBuyPanel((v) => !v)}
+            className="rounded-lg bg-emerald-600 px-4 py-3 font-semibold text-white shadow hover:bg-emerald-700"
+          >
+            {showBuyPanel ? '收起买入' : '买入 / 加仓 (T+1)'}
+          </button>
+          <button
+            onClick={startPortfolioAnalysis}
+            disabled={analyzingAll || positions.length === 0}
+            className="rounded-lg bg-gradient-to-r from-red-600 to-purple-600 px-5 py-3 font-semibold text-white shadow hover:from-red-700 hover:to-purple-700 disabled:opacity-50"
+          >
+            {analyzingAll ? '正在启动...' : '一键分析全部持仓'}
+          </button>
+        </div>
       </div>
+
+      {showBuyPanel && (
+        <section className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-5 dark:border-emerald-800 dark:bg-emerald-900/20">
+          <h2 className="mb-3 text-lg font-semibold text-emerald-900 dark:text-emerald-200">
+            模拟买入 / 加仓（遵循100股整手、现金扣减及T+1当日锁仓）
+          </h2>
+          <form onSubmit={submitBuy} className="grid gap-3 md:grid-cols-5">
+            <Field label="股票代码" value={buyCode} required maxLength={6} onChange={setBuyCode} />
+            <Field label="名称（可留空）" value={buyName} onChange={setBuyName} />
+            <Field label="买入股数（整手）" type="number" step="100" value={buyQuantity} required onChange={setBuyQuantity} />
+            <Field label="买入成交价" type="number" step="0.001" value={buyPrice} required onChange={setBuyPrice} />
+            <Field label="买入逻辑" value={buyThesis} onChange={setBuyThesis} />
+            <div className="md:col-span-5 flex flex-wrap items-center justify-between gap-2 text-xs text-gray-600 dark:text-gray-300">
+              <span>
+                预计花费：¥{money((Number(buyQuantity) || 0) * (Number(buyPrice) || 0) + calcBuyFee(Number(buyPrice) || 0, Number(buyQuantity) || 0))}
+                （含佣金约 ¥{money(calcBuyFee(Number(buyPrice) || 0, Number(buyQuantity) || 0))}；可用现金 ¥{money(summary.available_cash)}）
+              </span>
+              <button
+                type="submit"
+                disabled={buying}
+                className="rounded-lg bg-emerald-600 px-5 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+              >
+                {buying ? '提交中...' : '确认买入'}
+              </button>
+            </div>
+          </form>
+        </section>
+      )}
 
       {error && (
         <div className="rounded-lg border border-red-300 bg-red-50 p-3 text-sm text-red-700 dark:border-red-800 dark:bg-red-900/20 dark:text-red-300">
@@ -460,7 +556,7 @@ export default function PortfolioPage() {
               {sellingId === position.id && (
                 <div className="mt-4 rounded-lg border border-rose-200 bg-rose-50 p-4 dark:border-rose-800 dark:bg-rose-900/20">
                   <div className="mb-3 text-sm font-medium text-rose-800 dark:text-rose-200">
-                    卖出 {position.name}（按手交易：1手=100股；手续费万五，最低5元；剩余股数成本价不变）
+                    卖出 {position.name}（按手交易：1手=100股；综合税费约万7.5，最低5元；剩余股数成本价不变）
                   </div>
                   <div className="grid gap-3 sm:grid-cols-3">
                     <label className="text-sm text-gray-600 dark:text-gray-300">

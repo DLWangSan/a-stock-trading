@@ -26,9 +26,13 @@ from db import (
     create_debate_job, update_debate_job, get_debate_job, list_debate_jobs, cancel_debate_job, delete_debate_job
 )
 from ai_service import AIService
+from backtest_engine import run_strategy_backtest
+from chan_engine import analyze_multi_timeframe_chan
+from chan_strategy import scan_chan_strategy
 from four_lights_strategy import scan_four_lights
 from overnight_strategy import scan_overnight
 from market_context_service import build_market_sentiment_context
+from market_regime import format_market_regime_for_ai, get_market_regime
 from portfolio_service import build_ai_portfolio_context
 from strategy_scorer import rank_strong_stocks
 from strategy_multi_select import (
@@ -43,6 +47,7 @@ from strategy_signal_service import (
     get_local_capital_flow_map,
     list_signal_runs,
     save_capital_flow_snapshots,
+    save_chan_run,
     save_four_lights_run,
     save_overnight_run,
     validate_pending_signals,
@@ -57,6 +62,37 @@ from pipeline_feishu import (
     verify_feishu_event_token,
     run_pipeline_in_thread,
 )
+
+def _infer_agent_role(agent) -> str:
+    """根据Agent名称与类型映射上下文裁剪角色，减少无关噪音。"""
+    name = str(getattr(agent, 'name', '') or '')
+    atype = str(getattr(agent, 'type', '') or '')
+    if atype == 'intraday_t' or '做T' in name:
+        return 'intraday_t'
+    if '缠论' in name:
+        return 'chan'
+    if '超短' in name:
+        return 'ultra_short'
+    if '龙头' in name:
+        return 'leader_dip'
+    if '技术' in name:
+        return 'technical'
+    if '基本面' in name:
+        return 'fundamental'
+    if '资金' in name:
+        return 'capital'
+    if '行业' in name:
+        return 'industry'
+    if '舆情' in name:
+        return 'sentiment'
+    if '看多' in name:
+        return 'bull'
+    if '看空' in name:
+        return 'bear'
+    if atype == 'review' or '复盘' in name:
+        return 'review'
+    return 'technical'
+
 
 def register_routes(app):
     """注册所有API路由"""
@@ -877,6 +913,10 @@ def register_routes(app):
             stock_data = get_comprehensive_data_with_indicators(code_str)
             formatted_data = format_for_ai(stock_data)
             portfolio_context = build_ai_portfolio_context(db, code_str)
+            try:
+                market_regime_context = format_market_regime_for_ai(get_market_regime())
+            except Exception:
+                market_regime_context = "【A股市场情绪周期】暂不可用"
 
             # 获取舆情数据（新闻+帖子）
             try:
@@ -885,6 +925,17 @@ def register_routes(app):
                 sentiment_text = "News:\n" + "\n".join([f"- {n.get('title','')}" for n in news_list]) + "\n\nPosts:\n" + "\n".join([f"- {p.get('title','')}" for p in posts_list[:10]])
             except Exception as e:
                 sentiment_text = f"Sentiment data unavailable: {str(e)}"
+
+            role_formatted_cache = {}
+            def get_role_data(agent_obj):
+                role = _infer_agent_role(agent_obj)
+                if role not in role_formatted_cache:
+                    role_formatted_cache[role] = format_for_ai(
+                        stock_data,
+                        chan_result=stock_data.get('chan'),
+                        role=role,
+                    )
+                return role_formatted_cache[role]
 
             default_model_map = {
                 'openai': 'gpt-3.5-turbo',
@@ -924,11 +975,13 @@ def register_routes(app):
                         agent,
                         f"{agent.prompt}\n\n"
                         f"{current_time_info}\n\n"
-                        f"Stock Data:\n{formatted_data}\n\n"
+                        f"{market_regime_context}\n\n"
+                        f"Stock Data:\n{get_role_data(agent)}\n\n"
                         f"{portfolio_context}\n\n"
                         f"Sentiment Data:\n{sentiment_text}\n\n"
                         f"Round {round_idx} Analysis:\n"
-                        f"Build on your previous analysis and provide new insights without repetition.\n\n"
+                        "Build on your previous analysis and cite exact numbers from the data above. "
+                        "Do NOT fabricate missing fields.\n\n"
                         f"Previous Analysis (if any):\n{prev_analysis}\n\n"
                         f"Please provide your analysis in Chinese."
                     ))
@@ -986,13 +1039,17 @@ def register_routes(app):
                         agent,
                         f"{agent.prompt}\n\n"
                         f"{current_time_info}\n\n"
-                        "You are participating in a multi-agent debate.\n\n"
-                        f"Current Stock Data:\n{formatted_data}\n\n"
+                        "You are participating in a structured multi-agent debate.\n\n"
+                        f"{market_regime_context}\n\n"
+                        f"Current Stock Data:\n{get_role_data(agent)}\n\n"
                         f"{portfolio_context}\n\n"
                         f"Sentiment Data:\n{sentiment_text}\n\n"
                         f"Debate Round {round_idx}:\n"
-                        "Respond with counterarguments, supporting evidence, and actionable insights.\n"
-                        "Focus on your unique perspective and address opposing viewpoints.\n\n"
+                        "Respond strictly using this 3-part structure:\n"
+                        "1. 【核心共识】Points you validate from peers with concrete evidence.\n"
+                        "2. 【关键反驳与风险】Specific peer assumptions you challenge using price/Chan/capital/regime facts.\n"
+                        "3. 【立场修正与置信度(0-100)】Updated conclusion, stance, and confidence score.\n"
+                        "Do not politely agree without evidence, and never invent missing data.\n\n"
                         f"Other agents' latest analyses:\n{other_latest}\n\n"
                         f"Recent Debate History:\n{recent_debate}\n\n"
                         "Please provide your debate response in Chinese."
@@ -1040,12 +1097,15 @@ def register_routes(app):
 
             operator_prompt = (
                 "You are a senior trading operator and debate recorder.\n"
-                "Based on the multi-agent analysis and debate transcript, produce a final research report in Markdown.\n"
-                "The report must include sections: Basic Info, Overview, Key Points by Agent, Debate Summary, Risks, Final Recommendation.\n"
+                "Based on the Market Regime Snapshot, Chan Theory structures, multi-agent analysis, and debate transcript, "
+                "produce a final research report in Markdown.\n"
+                "The report must include sections: 市场情绪与大盘环境, Basic Info, Overview, Key Points by Agent, Debate Summary, Risks, Final Recommendation.\n"
                 "Use tables and bullet points where appropriate for readability.\n"
                 "Provide a clear trading operation suggestion in the Final Recommendation section, including "
-                "position percentage and amount, entry range, stop loss, take profit, validity period and invalidation conditions. "
-                "NO TRADE is valid when evidence or portfolio capacity is inadequate.\n\n"
+                "position percentage and amount (in 100-share lots), entry range, structural stop loss (anchored to Chan ZD/ZG or key support), "
+                "take profit, validity period and invalidation conditions. "
+                "NO TRADE / 空仓观望 is strongly recommended when market regime is 退潮防御 or risk-reward is poor.\n\n"
+                f"{market_regime_context}\n\n"
                 f"Stock Data (key fields):\n{formatted_data}\n\n"
                 f"{portfolio_context}\n\n"
                 f"Sentiment Summary:\n{sentiment_text}\n\n"
@@ -1126,6 +1186,10 @@ def register_routes(app):
 
             combined_data = "\n\n".join(stock_blocks)
             portfolio_context = build_ai_portfolio_context(db)
+            try:
+                market_regime_context = format_market_regime_for_ai(get_market_regime())
+            except Exception:
+                market_regime_context = "【A股市场情绪周期】暂不可用"
             profile = build_strategy_profile(
                 (strategy_profile or {}).get('strategy') if isinstance(strategy_profile, dict) else None,
                 candidate_lines=[candidate_context] if candidate_context else None,
@@ -1135,7 +1199,7 @@ def register_routes(app):
                 profile['candidate_summary'] = candidate_context
             strategy_brief = format_strategy_brief(profile)
             multi_instruction = build_strategy_multi_instruction(profile)
-            score_context = f"{strategy_brief}\n\n"
+            score_context = f"{market_regime_context}\n\n{strategy_brief}\n\n"
 
             def resolve_agent_config(agent):
                 provider = agent.ai_provider or get_config(db, 'default_ai_provider', 'openai')
@@ -1236,8 +1300,11 @@ def register_routes(app):
                         f"Current candidate data:\n{combined_data}\n\n"
                         f"{portfolio_context}\n\n"
                         f"Debate Round {round_idx}:\n"
-                        "Challenge opinions that ignore the strategy holding horizon or exit plan. "
-                        "Emphasize your preferred stock only if it fits this strategy.\n\n"
+                        "Respond strictly using:\n"
+                        "1. 【核心共识】Points you validate across candidates.\n"
+                        "2. 【关键反驳与风险】Specific peer assumptions you challenge using Chan structure, capital flow, and Market Regime facts.\n"
+                        "3. 【排序结论与置信度(0-100)】Preferred candidate (or 空仓观望 if market regime is weak) and confidence score.\n"
+                        "Never fabricate missing data.\n\n"
                         f"Other agents' latest analyses:\n{other_latest}\n\n"
                         f"Recent Debate History:\n{recent_debate}\n\n"
                         "Please provide your debate response in Chinese."
@@ -1279,7 +1346,7 @@ def register_routes(app):
 
             decision_prompt = build_strategy_decision_prompt(
                 profile,
-                strategy_brief,
+                f"{market_regime_context}\n\n{strategy_brief}",
                 combined_data,
                 portfolio_context,
                 transcript,
@@ -1992,7 +2059,129 @@ def register_routes(app):
         except:
             return None, None
     
+    # ==================== 市场情绪周期 & 缠论结构 API ====================
+
+    @app.route('/api/market/regime', methods=['GET'])
+    def market_regime_api():
+        """获取当前A股市场情绪周期、指数位置、涨跌停生态及动态仓位建议。"""
+        try:
+            force = request.args.get('refresh', 'false').lower() in ('1', 'true', 'yes')
+            data = get_market_regime(force_refresh=force)
+            return jsonify({'success': True, 'data': data})
+        except Exception as exc:
+            return jsonify({'success': False, 'error': str(exc)}), 500
+
+    @app.route('/api/chan/<code>', methods=['GET'])
+    def chan_analysis_api(code):
+        """获取个股多周期缠论划分（日线 + 30m + 可选5m）与图表叠加坐标。"""
+        try:
+            code_str = str(code).strip()
+            if not code_str.isdigit() or len(code_str) != 6:
+                return jsonify({'success': False, 'error': '股票代码应为6位数字'}), 400
+            include_5m = request.args.get('include_5m', 'false').lower() in ('1', 'true', 'yes')
+            daily_df = get_daily_kline(code_str, count=240)
+            min30_df = get_minute_kline(code_str, scale=30, datalen=160)
+            min5_df = get_minute_kline(code_str, scale=5, datalen=240) if include_5m else None
+            if daily_df is not None and len(daily_df) > 0:
+                daily_df = calculate_indicators(daily_df)
+            chan_res = analyze_multi_timeframe_chan(daily_df, min30_df, min5_df)
+            return jsonify({'success': True, 'code': code_str, 'data': chan_res})
+        except Exception as exc:
+            return jsonify({'success': False, 'error': str(exc)}), 500
+
     # ==================== 策略API ====================
+
+    @app.route('/api/strategy/chan/scan', methods=['POST'])
+    def scan_chan_api():
+        """扫描全市场高流动性标的，筛选日线+30m缠论多周期共振买点。"""
+        db = SessionLocal()
+        try:
+            body = request.get_json(silent=True) or {}
+            session = str(body.get('session') or 'auto')
+            top_n = max(2, min(int(body.get('top_n', 5)), 10))
+            result = scan_chan_strategy(
+                session=session,
+                top_n=top_n,
+                local_capital_flows=get_local_capital_flow_map(db),
+            )
+            capital_snapshots = result.pop('_capital_snapshots', [])
+            save_capital_flow_snapshots(db, capital_snapshots)
+            result['run_id'] = save_chan_run(db, result)
+            result['validation_target'] = (
+                '当日14:30后验证'
+                if result['session'] == 'morning'
+                else '下一交易日验证'
+            )
+            return jsonify({'success': True, 'data': result})
+        except ValueError as exc:
+            db.rollback()
+            return jsonify({'success': False, 'error': str(exc)}), 400
+        except Exception as exc:
+            db.rollback()
+            print(f"[API] 缠论策略扫描失败: {exc}")
+            return jsonify({'success': False, 'error': f'缠论策略扫描失败: {str(exc)}'}), 500
+        finally:
+            db.close()
+
+    @app.route('/api/strategy/chan/history', methods=['GET', 'DELETE'])
+    def chan_history_api():
+        """读取或清空缠论共振策略历史信号。"""
+        db = SessionLocal()
+        try:
+            if request.method == 'DELETE':
+                deleted = delete_all_signal_runs(db, 'chan')
+                return jsonify({'success': True, 'data': {'deleted': deleted}})
+            if request.args.get('validate', 'true').lower() in ('1', 'true', 'yes'):
+                validate_pending_signals(db)
+            limit = max(1, min(int(request.args.get('limit', 10)), 30))
+            return jsonify({
+                'success': True,
+                'data': list_signal_runs(db, limit_runs=limit, strategy='chan'),
+            })
+        finally:
+            db.close()
+
+    @app.route('/api/strategy/chan/history/<run_id>', methods=['DELETE'])
+    def delete_chan_history_api(run_id):
+        """按扫描批次删除缠论策略历史记录。"""
+        db = SessionLocal()
+        try:
+            deleted = delete_signal_run(db, run_id, strategy='chan')
+            if not deleted:
+                return jsonify({'success': False, 'error': '历史记录不存在'}), 404
+            return jsonify({'success': True, 'data': {'deleted': deleted}})
+        except Exception as exc:
+            db.rollback()
+            return jsonify({'success': False, 'error': str(exc)}), 500
+        finally:
+            db.close()
+
+    @app.route('/api/strategy/backtest', methods=['POST'])
+    def strategy_backtest_api():
+        """对指定股票列表执行基于T+1与真实税费规则的历史回测。"""
+        try:
+            body = request.get_json(silent=True) or {}
+            codes = body.get('codes') or []
+            if isinstance(codes, str):
+                codes = [c.strip() for c in codes.split(',') if c.strip()]
+            strategy = str(body.get('strategy') or 'chan')
+            days = max(90, min(int(body.get('days', 180)), 360))
+            stop_loss_pct = max(1.0, min(float(body.get('stop_loss_pct', 6.0)), 20.0))
+            take_profit_pct = max(2.0, min(float(body.get('take_profit_pct', 12.0)), 50.0))
+            max_hold_days = max(2, min(int(body.get('max_hold_days', 8)), 30))
+            result = run_strategy_backtest(
+                codes=codes,
+                strategy=strategy,
+                days=days,
+                stop_loss_pct=stop_loss_pct,
+                take_profit_pct=take_profit_pct,
+                max_hold_days=max_hold_days,
+            )
+            return jsonify({'success': True, 'data': result})
+        except ValueError as exc:
+            return jsonify({'success': False, 'error': str(exc)}), 400
+        except Exception as exc:
+            return jsonify({'success': False, 'error': f'回测执行失败: {str(exc)}'}), 500
 
     @app.route('/api/strategy/four_lights/scan', methods=['POST'])
     def scan_four_lights_api():
@@ -2366,6 +2555,11 @@ def register_routes(app):
             
             result_stocks = rank_strong_stocks(result_stocks, top_n=top_n)
             recommended_count = sum(1 for stock in result_stocks if stock['recommended'])
+            regime = {}
+            try:
+                regime = get_market_regime()
+            except Exception:
+                regime = {}
             print(
                 f"[API] 返回强势股数据，共 {len(result_stocks)} 只，"
                 f"推荐 {recommended_count} 只"
@@ -2383,6 +2577,7 @@ def register_routes(app):
                     'T-1': t1_date.strftime('%Y-%m-%d'),
                     'T-2': t2_date.strftime('%Y-%m-%d'),
                 },
+                'market_regime': regime,
                 'count': len(result_stocks),
                 'recommended_count': recommended_count,
                 'stocks': result_stocks

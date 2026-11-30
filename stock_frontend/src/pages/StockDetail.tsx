@@ -40,6 +40,12 @@ export default function StockDetail() {
     enabled: !!codeStr,
   });
 
+  const { data: chanData } = useQuery({
+    queryKey: ['chan-analysis', codeStr],
+    queryFn: () => stockAPI.getChanAnalysis(codeStr),
+    enabled: !!codeStr,
+  });
+
   // 获取日K线数据（包含技术指标）
   const { data: dailyData, isLoading: dailyLoading } = useQuery({
     queryKey: ['daily', codeStr],
@@ -145,7 +151,7 @@ export default function StockDetail() {
                 <div>
                   <div className="text-sm text-gray-500 dark:text-gray-400">成交量</div>
                   <div className="text-lg font-semibold text-gray-900 dark:text-white">
-                    {displayData?.volume ? (displayData.volume / 10000).toFixed(0) + '万手' : '--'}
+                    {displayData?.volume ? (displayData.volume / 1000000).toFixed(2) + '万手' : '--'}
                   </div>
                 </div>
                 <div>
@@ -182,9 +188,50 @@ export default function StockDetail() {
               comprehensiveData?.daily || 
               null
             }
+            chanAnalysis={chanData || null}
           />
         )}
       </div>
+
+      {/* 缠论多周期结构 */}
+      {chanData && (
+        <div className="bg-white dark:bg-gray-800 rounded-lg shadow p-6">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+            <h2 className="text-xl font-semibold text-gray-900 dark:text-white">缠论多周期结构与动力学</h2>
+            <span className="rounded-full bg-indigo-100 px-3 py-1 text-xs font-semibold text-indigo-700 dark:bg-indigo-900/40 dark:text-indigo-300">
+              {chanData.resonance.type} · 共振分 {chanData.resonance.score}
+            </span>
+          </div>
+          <div className="grid gap-4 md:grid-cols-2">
+            {([
+              { title: '日线级别', tf: chanData.daily },
+              { title: '30分钟级别', tf: chanData.min30 },
+            ]).map(({ title, tf }) => (
+              <div key={title} className="rounded-lg border border-gray-200 p-4 dark:border-gray-700">
+                <div className="flex items-center justify-between mb-2">
+                  <span className="font-semibold text-gray-900 dark:text-white">{title}</span>
+                  <span className="rounded bg-purple-100 px-2 py-0.5 text-xs font-medium text-purple-700 dark:bg-purple-900/30 dark:text-purple-300">
+                    主信号: {tf.evaluation?.primary_signal || 'NONE'}
+                  </span>
+                </div>
+                <div className="space-y-1 text-sm text-gray-600 dark:text-gray-300">
+                  <div>
+                    最新中枢：{tf.latest_zhongshu
+                      ? `[ZD ${tf.latest_zhongshu.zd.toFixed(2)} ~ ZG ${tf.latest_zhongshu.zg.toFixed(2)}]（宽 ${tf.latest_zhongshu.width_pct}% / ${tf.latest_zhongshu.bi_count}笔）`
+                      : '暂未形成三笔中枢'}
+                  </div>
+                  <div>相对位置：{tf.evaluation?.position_vs_zs || 'N/A'}</div>
+                  <div>背驰状态：{tf.divergence?.note || '无'}</div>
+                  <div>
+                    结构参考：支撑 {tf.evaluation?.support_level ?? '--'} · 阻力 {tf.evaluation?.resistance_level ?? '--'}
+                    {tf.evaluation?.stop_loss_ref != null ? ` · 止损参考 ${tf.evaluation.stop_loss_ref}` : ''}
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* 技术指标 */}
       {comprehensiveData?.indicators && (

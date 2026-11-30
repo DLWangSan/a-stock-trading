@@ -6,7 +6,8 @@ from datetime import datetime
 from typing import Optional
 
 from data_fetchers import get_realtime_data
-from models import Position, TradingProfile
+from db import get_config, set_config
+from models import Position, TradingProfile, Watchlist
 
 
 STYLE_META = {
@@ -37,9 +38,11 @@ RISK_LEVELS = {'conservative', 'balanced', 'aggressive'}
 # A股交易单位：1手 = 100股
 LOT_SIZE = 100
 
-# A股卖出手续费：万五，单笔最低5元
-SELL_FEE_RATE = 0.0005
+# A股买入/卖出费用参数（卖出含万五印花税+佣金，买入仅佣金）
+BUY_FEE_RATE = 0.00025
+SELL_FEE_RATE = 0.00075
 SELL_FEE_MIN = 5.0
+BUY_FEE_MIN = 5.0
 
 A_SHARE_LOT_RULES = (
     'A股交易单位：1手=100股。买入/加仓建议数量必须按手（100的整数倍），且至少1手；'
@@ -48,12 +51,133 @@ A_SHARE_LOT_RULES = (
 )
 
 
+def calc_buy_fee(price: float, quantity: int) -> float:
+    """计算买入手续费：成交额 * 万2.5，最低5元。"""
+    amount = float(price) * int(quantity)
+    if amount <= 0:
+        return 0.0
+    return round(max(amount * BUY_FEE_RATE, BUY_FEE_MIN), 2)
+
+
 def calc_sell_fee(price: float, quantity: int) -> float:
-    """计算卖出手续费：成交额 * 万五，最低5元。"""
+    """计算卖出综合费用（含印花税与佣金）：成交额 * 万7.5，最低5元。"""
     amount = float(price) * int(quantity)
     if amount <= 0:
         return 0.0
     return round(max(amount * SELL_FEE_RATE, SELL_FEE_MIN), 2)
+
+
+def sync_t1_available_quantities(db, today: Optional[datetime] = None) -> int:
+    """跨交易日自动执行 T+1 可卖数量解冻（把前一日以前买入的持仓解锁为可卖）。"""
+    now = today or datetime.now()
+    today_str = now.strftime('%Y-%m-%d')
+    last_sync = get_config(db, 'last_t1_sync_date')
+    if last_sync == today_str:
+        return 0
+
+    unlocked = 0
+    for pos in db.query(Position).all():
+        ref_dt = pos.updated_at or pos.created_at
+        if last_sync is not None and last_sync < today_str and (ref_dt is None or ref_dt.strftime('%Y-%m-%d') < today_str):
+            if pos.available_quantity < pos.quantity:
+                pos.available_quantity = pos.quantity
+                unlocked += 1
+        elif last_sync is None and ref_dt is not None and ref_dt.strftime('%Y-%m-%d') < today_str:
+            if pos.available_quantity < pos.quantity:
+                pos.available_quantity = pos.quantity
+                unlocked += 1
+
+    set_config(db, 'last_t1_sync_date', today_str)
+    if unlocked:
+        db.commit()
+    return unlocked
+
+
+def apply_buy_trade(
+    db,
+    code: str,
+    quantity: int,
+    price: float,
+    name: Optional[str] = None,
+    target_price: Optional[float] = None,
+    stop_loss_price: Optional[float] = None,
+    thesis: str = '',
+) -> dict:
+    """执行买入（遵循A股100股整手与T+1锁仓：当日买入不增加今日可卖数量）。"""
+    code = str(code).strip()
+    if not code.isdigit() or len(code) != 6:
+        raise ValueError('股票代码必须是6位数字')
+    quantity = int(quantity)
+    price = float(price)
+    if quantity <= 0 or quantity % LOT_SIZE != 0:
+        raise ValueError(f'买入数量必须是{LOT_SIZE}股的整数倍（至少1手）')
+    if price <= 0:
+        raise ValueError('买入价格必须大于0')
+
+    sync_t1_available_quantities(db)
+    profile = get_or_create_profile(db)
+    gross = round(price * quantity, 2)
+    fee = calc_buy_fee(price, quantity)
+    total_cost_cash = round(gross + fee, 2)
+    available_cash = float(profile.available_cash or 0.0)
+    if total_cost_cash > available_cash + 1e-6:
+        raise ValueError(f'可用现金不足（需 ¥{total_cost_cash:.2f}，当前可用 ¥{available_cash:.2f}）')
+
+    position = db.query(Position).filter(Position.code == code).first()
+    if position is None:
+        resolved_name = (name or '').strip()
+        if not resolved_name:
+            realtime = get_realtime_data(code)
+            resolved_name = (realtime or {}).get('name') or code
+        position = Position(
+            code=code,
+            name=resolved_name,
+            quantity=quantity,
+            available_quantity=0,  # T+1：当日新开仓不可当日卖出
+            avg_cost=round(total_cost_cash / quantity, 4),
+            opened_at=datetime.now(),
+            target_price=target_price,
+            stop_loss_price=stop_loss_price,
+            thesis=(thesis or '').strip(),
+        )
+        db.add(position)
+    else:
+        old_cost = float(position.avg_cost) * int(position.quantity)
+        new_qty = int(position.quantity) + quantity
+        position.avg_cost = round((old_cost + total_cost_cash) / new_qty, 4)
+        position.quantity = new_qty
+        # available_quantity 保持不变（T+1约束）
+        if target_price is not None:
+            position.target_price = target_price
+        if stop_loss_price is not None:
+            position.stop_loss_price = stop_loss_price
+        if thesis:
+            position.thesis = thesis.strip()
+
+    if not db.query(Watchlist).filter(Watchlist.code == code).first():
+        db.add(Watchlist(code=code, name=position.name))
+
+    profile.available_cash = round(max(0.0, available_cash - total_cost_cash), 2)
+    db.commit()
+    db.refresh(position)
+    db.refresh(profile)
+
+    return {
+        'position': serialize_position(position),
+        'trade': {
+            'code': position.code,
+            'name': position.name,
+            'quantity': quantity,
+            'price': price,
+            'gross_amount': gross,
+            'fee': fee,
+            'total_cash_spent': total_cost_cash,
+            'new_avg_cost': position.avg_cost,
+            'total_quantity': position.quantity,
+            'available_quantity': position.available_quantity,
+            'available_cash': profile.available_cash,
+        },
+    }
 
 
 def validate_sell_quantity(quantity: int, available_quantity: int, total_quantity: Optional[int] = None) -> int:
@@ -211,6 +335,7 @@ def serialize_position(position: Position, realtime: Optional[dict] = None) -> d
 
 def build_portfolio_snapshot(db) -> dict:
     """获取含实时价格、仓位比例和账户汇总的组合快照。"""
+    sync_t1_available_quantities(db)
     profile = get_or_create_profile(db)
     positions = db.query(Position).order_by(Position.updated_at.desc()).all()
     rows = []

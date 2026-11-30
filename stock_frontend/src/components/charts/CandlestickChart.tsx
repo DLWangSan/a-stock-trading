@@ -2,17 +2,19 @@ import { useEffect, useRef, useState } from 'react';
 import { createChart, ColorType } from 'lightweight-charts';
 import type { CandlestickData, IChartApi, ISeriesApi, LineData } from 'lightweight-charts';
 import { useQuery } from '@tanstack/react-query';
+import type { ChanAnalysis } from '../../services/api';
 
 interface CandlestickChartProps {
   code: string;
   buyZones?: Array<{ price: number; label: string }>;
   sellZones?: Array<{ price: number; label: string }>;
   indicatorsData?: any; // 包含MA等指标的数据
+  chanAnalysis?: ChanAnalysis | null;
 }
 
 type KlineType = 'daily' | 'minute1' | 'minute5' | 'minute30';
 
-export default function CandlestickChart({ code, buyZones, sellZones, indicatorsData }: CandlestickChartProps) {
+export default function CandlestickChart({ code, buyZones, sellZones, indicatorsData, chanAnalysis }: CandlestickChartProps) {
   const chartContainerRef = useRef<HTMLDivElement>(null);
   const legendRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -519,6 +521,89 @@ export default function CandlestickChart({ code, buyZones, sellZones, indicators
           console.error('添加卖出价格线失败:', error);
         }
       });
+    }
+
+    // 叠加缠论中枢(ZD/ZG)与笔连线（仅日K/30mK线）
+    const activeChanTf =
+      klineType === 'daily'
+        ? chanAnalysis?.daily
+        : klineType === 'minute30'
+          ? chanAnalysis?.min30
+          : null;
+
+    if (activeChanTf && activeChanTf.available && chart && candlestickSeries) {
+      if (activeChanTf.latest_zhongshu) {
+        const zs = activeChanTf.latest_zhongshu;
+        try {
+          candlestickSeries.createPriceLine({
+            price: zs.zg,
+            color: '#7c3aed',
+            lineWidth: 1,
+            lineStyle: 2,
+            axisLabelVisible: true,
+            title: `中枢ZG ${zs.zg.toFixed(2)}`,
+          });
+          candlestickSeries.createPriceLine({
+            price: zs.zd,
+            color: '#6366f1',
+            lineWidth: 1,
+            lineStyle: 2,
+            axisLabelVisible: true,
+            title: `中枢ZD ${zs.zd.toFixed(2)}`,
+          });
+        } catch {
+          // 忽略价格线异常
+        }
+      }
+
+      if (activeChanTf.bis && activeChanTf.bis.length > 0) {
+        const toChartTime = (raw: string): string | number | null => {
+          if (klineType === 'daily') {
+            const d = raw.split(' ')[0];
+            return /^\d{4}-\d{2}-\d{2}$/.test(d) ? d : null;
+          }
+          const dt = new Date(raw);
+          return isNaN(dt.getTime()) ? null : Math.floor(dt.getTime() / 1000);
+        };
+
+        const biPoints: Array<{ time: string | number; value: number }> = [];
+        activeChanTf.bis.forEach((b, idx) => {
+          const t1 = toChartTime(b.start_time);
+          const t2 = toChartTime(b.end_time);
+          if (idx === 0 && t1 !== null) {
+            biPoints.push({ time: t1, value: b.start_price });
+          }
+          if (t2 !== null) {
+            biPoints.push({ time: t2, value: b.end_price });
+          }
+        });
+
+        // 去重相同时间戳，确保严格升序
+        const deduped: LineData[] = [];
+        const seen = new Set<string | number>();
+        for (const pt of biPoints) {
+          if (!seen.has(pt.time)) {
+            seen.add(pt.time);
+            deduped.push(pt as LineData);
+          }
+        }
+        if (deduped.length >= 2) {
+          try {
+            const biSeries = chart.addLineSeries({
+              color: '#9333ea',
+              lineWidth: 2,
+              lineStyle: 0,
+              priceLineVisible: false,
+              lastValueVisible: false,
+              title: '缠论笔',
+            });
+            biSeries.setData(deduped);
+            maSeriesRef.current.set('CHAN_BI', biSeries);
+          } catch {
+            // 忽略缠论笔绘制异常
+          }
+        }
+      }
     }
 
     chartRef.current = chart;

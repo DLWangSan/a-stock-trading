@@ -87,11 +87,74 @@ def get_realtime_data(code):
         return None
 
 
-def get_minute_kline(code, scale=5, datalen=240):
-    """获取分钟K线数据"""
+def _fetch_eastmoney_kline(code, klt, count, fqt=1):
+    """从东方财富获取前复权K线（成交量统一折算为股，与新浪实时成交量一致）。"""
+    secid = get_secid(code)
+    url = "http://push2his.eastmoney.com/api/qt/stock/kline/get"
+    params = {
+        'secid': secid,
+        'ut': 'fa5fd1943c7b386f172d6893dbfba10b',
+        'fields1': 'f1,f2,f3,f4,f5,f6',
+        'fields2': 'f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61',
+        'klt': str(klt),
+        'fqt': str(fqt),
+        'end': '20500101',
+        'lmt': str(max(1, min(int(count), 1023))),
+    }
+    response = requests.get(
+        url,
+        params=params,
+        timeout=10,
+        headers={
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+            'Referer': 'http://quote.eastmoney.com',
+        },
+    )
+    if response.status_code != 200:
+        return None
+    payload = response.json()
+    klines = ((payload or {}).get('data') or {}).get('klines') or []
+    if not klines:
+        return None
+
+    rows = []
+    for raw in klines:
+        parts = str(raw).split(',')
+        if len(parts) < 6:
+            continue
+        try:
+            # 东财 f56 单位为手(100股)，折算为股以对齐新浪日线/实时口径
+            rows.append({
+                'day': parts[0],
+                'open': float(parts[1]),
+                'close': float(parts[2]),
+                'high': float(parts[3]),
+                'low': float(parts[4]),
+                'volume': float(parts[5]) * 100.0,
+                'amount': float(parts[6]) if len(parts) > 6 and parts[6] else None,
+                'pct_change': float(parts[8]) if len(parts) > 8 and parts[8] else None,
+                'turnover_rate': float(parts[10]) if len(parts) > 10 and parts[10] else None,
+            })
+        except (TypeError, ValueError):
+            continue
+    return pd.DataFrame(rows) if rows else None
+
+
+def get_minute_kline(code, scale=5, datalen=240, fqt=1):
+    """获取分钟K线数据（优先东方财富前复权，失败回退新浪）。"""
     try:
+        df = None
+        try:
+            df = _fetch_eastmoney_kline(code, klt=int(scale), count=datalen, fqt=fqt)
+            if df is not None and len(df) > 0:
+                df['datetime'] = pd.to_datetime(df['day'], errors='coerce')
+                df = df.dropna(subset=['datetime']).sort_values('datetime').reset_index(drop=True)
+                return df
+        except Exception:
+            df = None
+
         sina_code = get_stock_code_format(code)
-        url = f"http://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData"
+        url = "http://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData"
         params = {
             'symbol': sina_code,
             'scale': scale,
@@ -192,11 +255,20 @@ def get_timeline_data(code):
         return None
 
 
-def get_daily_kline(code, count=240):
-    """获取日K线数据"""
+def get_daily_kline(code, count=240, fqt=1):
+    """获取日K线数据（优先东方财富前复权，失败回退新浪）。"""
     try:
+        try:
+            df = _fetch_eastmoney_kline(code, klt=101, count=count, fqt=fqt)
+            if df is not None and len(df) > 0:
+                df['date'] = pd.to_datetime(df['day'], format='%Y-%m-%d', errors='coerce')
+                df = df.dropna(subset=['date']).sort_values('date').reset_index(drop=True)
+                return df
+        except Exception:
+            pass
+
         sina_code = get_stock_code_format(code)
-        url = f"http://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData"
+        url = "http://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData"
         params = {
             'symbol': sina_code,
             'scale': 240,

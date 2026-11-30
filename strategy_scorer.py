@@ -3,12 +3,18 @@
 """强势候选股的轻量硬过滤与量化评分。"""
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 import pandas as pd
 
 from data_fetchers import get_daily_kline, get_money_flow_history
-from technical_indicators import calculate_indicators
+from market_regime import get_market_regime
+from technical_indicators import (
+    align_daily_with_realtime,
+    calculate_indicators,
+    compute_historical_avg_volume,
+)
 
 
 def _limit_time_score(value: Any) -> float:
@@ -85,21 +91,27 @@ def score_strong_stock(stock: Dict[str, Any]) -> Dict[str, Any]:
     if break_count >= 2:
         hard_filter_reasons.append('炸板次数不少于2次')
 
-    # 3) 日线趋势与量价（35分）
+    # 3) 日线趋势与量价（35分，使用实时价格对齐当日Bar）
     try:
         daily = get_daily_kline(str(stock['code']), count=80)
         if daily is not None and len(daily) >= 20:
+            rt_mock = {
+                'current_price': stock.get('current_price'),
+                'volume': stock.get('volume'),
+                'date': datetime.now().strftime('%Y-%m-%d'),
+            }
+            daily, historical_daily = align_daily_with_realtime(daily, rt_mock)
             daily = calculate_indicators(daily)
             latest = daily.iloc[-1]
-            close = _safe_float(latest.get('close'))
+            close = _safe_float(stock.get('current_price')) or _safe_float(latest.get('close'))
             ma5 = _safe_float(latest.get('MA5'))
             ma10 = _safe_float(latest.get('MA10'))
             ma20 = _safe_float(latest.get('MA20'))
             rsi = _safe_float(latest.get('RSI14'))
             dif = _safe_float(latest.get('MACD_DIF'))
             dea = _safe_float(latest.get('MACD_DEA'))
-            recent_volume = _safe_float(latest.get('volume'))
-            avg_volume = _safe_float(daily['volume'].tail(20).mean()) if 'volume' in daily else None
+            recent_volume = _safe_float(stock.get('volume')) or _safe_float(latest.get('volume'))
+            avg_volume = compute_historical_avg_volume(historical_daily, window=20)
             volume_ratio = recent_volume / avg_volume if recent_volume and avg_volume else None
 
             metrics.update({
@@ -174,13 +186,23 @@ def score_strong_stock(stock: Dict[str, Any]) -> Dict[str, Any]:
 def rank_strong_stocks(stocks: List[Dict[str, Any]], top_n: int = 5) -> List[Dict[str, Any]]:
     if not stocks:
         return []
+    regime = {}
+    try:
+        regime = get_market_regime()
+    except Exception:
+        regime = {}
+    allow_relay = regime.get('allow_aggressive_relay', True)
+
     with ThreadPoolExecutor(max_workers=min(5, len(stocks))) as executor:
         scored = list(executor.map(score_strong_stock, stocks))
+    if not allow_relay:
+        for stock in scored:
+            stock['risk_flags'] = ([f"当前市场处于{regime.get('regime_label', '弱势')}期，接力风险高"] + stock.get('risk_flags', []))[:4]
     scored.sort(key=lambda item: (item['eligible'], item['score']), reverse=True)
     recommended = 0
     for index, stock in enumerate(scored, start=1):
         stock['rank'] = index
-        stock['recommended'] = stock['eligible'] and recommended < top_n
+        stock['recommended'] = allow_relay and stock['eligible'] and recommended < top_n
         if stock['recommended']:
             recommended += 1
     return scored

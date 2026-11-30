@@ -11,6 +11,7 @@ from models import Position, SessionLocal, Watchlist
 from portfolio_service import (
     RISK_LEVELS,
     STYLE_META,
+    apply_buy_trade,
     apply_sell_trade,
     build_portfolio_snapshot,
     get_or_create_profile,
@@ -209,9 +210,35 @@ def register_portfolio_routes(app):
         finally:
             db.close()
 
+    @app.route('/api/portfolio/buy', methods=['POST'])
+    def buy_position_api():
+        """买入/加仓：整手买入，自动扣减现金、摊薄成本并执行T+1锁仓（不增加今日可卖）。"""
+        db = SessionLocal()
+        try:
+            data = request.get_json(silent=True) or {}
+            result = apply_buy_trade(
+                db,
+                code=data.get('code', ''),
+                quantity=int(data.get('quantity') or 0),
+                price=float(data.get('price') or 0),
+                name=data.get('name'),
+                target_price=float(data['target_price']) if data.get('target_price') not in (None, '') else None,
+                stop_loss_price=float(data['stop_loss_price']) if data.get('stop_loss_price') not in (None, '') else None,
+                thesis=str(data.get('thesis') or ''),
+            )
+            return jsonify({'success': True, 'data': result})
+        except ValueError as e:
+            db.rollback()
+            return jsonify({'success': False, 'error': str(e)}), 400
+        except Exception as e:
+            db.rollback()
+            return jsonify({'success': False, 'error': str(e)}), 500
+        finally:
+            db.close()
+
     @app.route('/api/portfolio/positions/<int:position_id>/sell', methods=['POST'])
     def sell_position_api(position_id):
-        """卖出持仓：万五手续费、最低5元；回笼现金；成本价对剩余股数不变。"""
+        """卖出持仓：万7.5综合费用（含印花税与佣金）、最低5元；回笼现金；成本价对剩余股数不变。"""
         db = SessionLocal()
         try:
             position = db.query(Position).filter(Position.id == position_id).first()

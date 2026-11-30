@@ -148,6 +148,170 @@ export interface FourLightsRun {
   }>;
 }
 
+export interface MarketRegime {
+  timestamp: string;
+  regime_code: 'ice_point' | 'recovery' | 'bull_rush' | 'divergence' | 'ebb_tide';
+  regime_label: string;
+  advice: string;
+  suggested_max_position_pct: number;
+  allow_aggressive_relay: boolean;
+  indices: Array<{
+    name: string;
+    code: string;
+    price?: number | null;
+    change_percent?: number | null;
+    above_ma20?: boolean | null;
+  }>;
+  breadth: {
+    sample_count: number;
+    advancers: number;
+    decliners: number;
+    breadth_ratio?: number | null;
+    median_change_pct?: number | null;
+    top_liquid_amount_yi?: number | null;
+  };
+  limit_stats: {
+    limit_up_count?: number | null;
+    limit_down_count?: number | null;
+    broken_limit_count?: number | null;
+    broken_rate_pct?: number | null;
+    max_consecutive_boards?: number | null;
+  };
+  top_sectors: Array<{ industry: string; limit_up_count: number }>;
+}
+
+export interface ChanTimeframeResult {
+  timeframe: string;
+  available: boolean;
+  bar_count: number;
+  bi_count: number;
+  zhongshu_count: number;
+  latest_zhongshu?: {
+    zd: number;
+    zg: number;
+    dd: number;
+    gg: number;
+    start_time: string;
+    end_time: string;
+    bi_count: number;
+    width_pct: number;
+  } | null;
+  bis: Array<{
+    bi_index: number;
+    direction: 'up' | 'down';
+    start_time: string;
+    end_time: string;
+    start_price: number;
+    end_price: number;
+    amplitude_pct: number;
+    macd_area: number;
+  }>;
+  fractals: Array<{
+    type: 'top' | 'bottom';
+    time: string;
+    price: number;
+  }>;
+  divergence: {
+    bullish_divergence: boolean;
+    bearish_divergence: boolean;
+    divergence_ratio?: number | null;
+    note: string;
+  };
+  evaluation: {
+    primary_signal: string;
+    signals: string[];
+    signal_strength: number;
+    position_vs_zs: string;
+    support_level?: number | null;
+    resistance_level?: number | null;
+    stop_loss_ref?: number | null;
+    target_ref?: number | null;
+  };
+}
+
+export interface ChanAnalysis {
+  daily: ChanTimeframeResult;
+  min30: ChanTimeframeResult;
+  min5?: ChanTimeframeResult | null;
+  resonance: {
+    type: string;
+    score: number;
+    daily_signal: string;
+    min30_signal: string;
+    min5_signal: string;
+    notes: string[];
+  };
+}
+
+export interface ChanCandidate {
+  code: string;
+  name: string;
+  current_price: number;
+  change_percent: number;
+  amount: number;
+  turnover_rate: number;
+  chan_signal: string;
+  resonance_type: string;
+  score: number;
+  rank: number;
+  actionable: boolean;
+  recommended: boolean;
+  checks: Record<'chan_structure' | 'no_top_risk' | 'volume_price' | 'capital_support', boolean>;
+  details: Record<string, number | string | null>;
+  score_reasons: string[];
+  risk_flags: string[];
+  holding_horizon: string;
+}
+
+export interface ChanScan {
+  run_id: string;
+  strategy: 'chan';
+  description: string;
+  holding_horizon: string;
+  session: 'morning' | 'afternoon';
+  scan_time: string;
+  validation_target: string;
+  universe_count: number;
+  preselected_count: number;
+  count: number;
+  actionable_count: number;
+  market_regime?: MarketRegime;
+  stocks: ChanCandidate[];
+}
+
+export interface BacktestResult {
+  strategy: string;
+  days: number;
+  params: Record<string, number | boolean>;
+  summary: {
+    stock_count: number;
+    total_trades: number;
+    win_rate_pct: number;
+    avg_trade_return_pct: number;
+    profit_factor: number;
+    avg_portfolio_return_pct: number;
+    worst_stock_drawdown_pct: number;
+  };
+  per_stock: Array<{
+    code: string;
+    trade_count: number;
+    return_pct: number;
+    max_drawdown_pct: number;
+  }>;
+  recent_trades: Array<{
+    code: string;
+    signal: string;
+    entry_date: string;
+    entry_price: number;
+    exit_date: string;
+    exit_price: number;
+    hold_days: number;
+    shares: number;
+    return_pct: number;
+    reason: string;
+  }>;
+}
+
 export interface OvernightCandidate {
   code: string;
   name: string;
@@ -429,6 +593,37 @@ class StockAPI {
     return data.data;
   }
 
+  async buyPosition(payload: {
+    code: string;
+    quantity: number;
+    price: number;
+    name?: string;
+    target_price?: number | null;
+    stop_loss_price?: number | null;
+    thesis?: string;
+  }): Promise<{
+    position: Position;
+    trade: {
+      code: string;
+      name: string;
+      quantity: number;
+      price: number;
+      gross_amount: number;
+      fee: number;
+      total_cash_spent: number;
+      new_avg_cost: number;
+      total_quantity: number;
+      available_quantity: number;
+      available_cash: number;
+    };
+  }> {
+    const data = await this.request<{ success: boolean; data: any }>('/api/portfolio/buy', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return data.data;
+  }
+
   async startPortfolioAnalysis(agentIds: number[]): Promise<{ job_id: string; name: string }> {
     const data = await this.request<{
       success: boolean;
@@ -581,6 +776,66 @@ class StockAPI {
 
   async getStrongStocks(limitTime: string): Promise<any> {
     return this.request(`/api/strategy/strong_stocks?limit_time=${encodeURIComponent(limitTime)}`);
+  }
+
+  async getMarketRegime(refresh = false): Promise<MarketRegime> {
+    const data = await this.request<{ success: boolean; data: MarketRegime }>(
+      `/api/market/regime?refresh=${refresh ? 'true' : 'false'}`
+    );
+    return data.data;
+  }
+
+  async getChanAnalysis(code: string, include5m = false): Promise<ChanAnalysis> {
+    const data = await this.request<{ success: boolean; data: ChanAnalysis }>(
+      `/api/chan/${code}?include_5m=${include5m ? 'true' : 'false'}`
+    );
+    return data.data;
+  }
+
+  async scanChanStrategy(session: 'auto' | 'morning' | 'afternoon' = 'auto'): Promise<ChanScan> {
+    const data = await this.request<{ success: boolean; data: ChanScan }>('/api/strategy/chan/scan', {
+      method: 'POST',
+      body: JSON.stringify({ session, top_n: 5 }),
+    });
+    return data.data;
+  }
+
+  async getChanHistory(limit = 10): Promise<FourLightsRun[]> {
+    const data = await this.request<{ success: boolean; data: FourLightsRun[] }>(
+      `/api/strategy/chan/history?limit=${limit}&validate=true`
+    );
+    return data.data;
+  }
+
+  async deleteChanHistory(runId: string): Promise<number> {
+    const data = await this.request<{ success: boolean; data: { deleted: number } }>(
+      `/api/strategy/chan/history/${encodeURIComponent(runId)}`,
+      { method: 'DELETE' }
+    );
+    return data.data.deleted;
+  }
+
+  async clearChanHistory(): Promise<number> {
+    const data = await this.request<{ success: boolean; data: { deleted: number } }>(
+      '/api/strategy/chan/history',
+      { method: 'DELETE' }
+    );
+    return data.data.deleted;
+  }
+
+  async runBacktest(payload: {
+    codes: string[];
+    strategy: 'chan' | 'four_lights';
+    days?: number;
+    stop_loss_pct?: number;
+    take_profit_pct?: number;
+    max_hold_days?: number;
+  }): Promise<BacktestResult> {
+    const data = await this.request<{ success: boolean; data: BacktestResult }>('/api/strategy/backtest', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return data.data;
   }
 
   async scanFourLights(session: 'auto' | 'morning' | 'afternoon' = 'auto'): Promise<FourLightsScan> {

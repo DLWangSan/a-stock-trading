@@ -13,7 +13,12 @@ import pandas as pd
 import requests
 
 from data_fetchers import get_daily_kline, get_money_flow, get_money_flow_history
-from technical_indicators import calculate_indicators
+from market_regime import get_market_regime
+from technical_indicators import (
+    align_daily_with_realtime,
+    calculate_indicators,
+    compute_historical_avg_volume,
+)
 
 
 SINA_MARKET_URL = (
@@ -227,6 +232,12 @@ def _analyze_candidate(
         daily = get_daily_kline(candidate['code'], count=90)
         if daily is None or len(daily) < 25:
             raise ValueError('日K数据不足')
+        rt_mock = {
+            'current_price': candidate['current_price'],
+            'volume': candidate.get('volume'),
+            'date': now.strftime('%Y-%m-%d'),
+        }
+        daily, historical_daily = align_daily_with_realtime(daily, rt_mock, trade_date_str=now.strftime('%Y-%m-%d'))
         daily = calculate_indicators(daily)
         latest = daily.iloc[-1]
         close = candidate['current_price']
@@ -242,7 +253,7 @@ def _analyze_candidate(
             if len(closes) >= 6 and float(closes.iloc[-6]) > 0
             else None
         )
-        avg_volume = _number(daily['volume'].tail(20).mean())
+        avg_volume = compute_historical_avg_volume(historical_daily, window=20)
         projected_volume = (candidate.get('volume') or 0) / _session_progress(now)
         projected_volume_ratio = projected_volume / avg_volume if avg_volume else None
 
@@ -373,8 +384,13 @@ def scan_four_lights(
     if resolved_session not in {'morning', 'afternoon'}:
         raise ValueError('session 必须是 auto、morning 或 afternoon')
 
-    snapshot = fetch_liquid_a_share_snapshot(pages=3)
-    preselected = _preselect(snapshot, limit=30)
+    snapshot = fetch_liquid_a_share_snapshot(pages=4)
+    preselected = _preselect(snapshot, limit=35)
+    regime = {}
+    try:
+        regime = get_market_regime()
+    except Exception:
+        regime = {}
     with ThreadPoolExecutor(max_workers=min(6, len(preselected) or 1)) as executor:
         analyzed = list(executor.map(
             lambda item: _analyze_candidate(
@@ -396,10 +412,13 @@ def scan_four_lights(
     candidates = [item for item in analyzed if item['light_count'] >= 2][:top_n]
     if not candidates:
         candidates = analyzed[:top_n]
+    ebb_tide = regime.get('regime_code') == 'ebb_tide'
     for index, item in enumerate(candidates, start=1):
         item['rank'] = index
-        item['actionable'] = item['light_count'] >= 3
+        item['actionable'] = (item['light_count'] >= 4) if ebb_tide else (item['light_count'] >= 3)
         item['recommended'] = item['actionable']
+        if ebb_tide and '市场处于退潮期，提高确认门槛并控制仓位' not in item['risk_flags']:
+            item['risk_flags'] = (['市场处于退潮期，仅四灯共振或轻仓观察'] + item['risk_flags'])[:4]
 
     return {
         'strategy': 'four_lights',
@@ -412,6 +431,7 @@ def scan_four_lights(
         'preselected_count': len(preselected),
         'count': len(candidates),
         'actionable_count': sum(1 for item in candidates if item['actionable']),
+        'market_regime': regime,
         'stocks': candidates,
         '_capital_snapshots': capital_snapshots,
     }

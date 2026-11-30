@@ -12,7 +12,12 @@ from four_lights_strategy import (
     _session_progress,
     fetch_liquid_a_share_snapshot,
 )
-from technical_indicators import calculate_indicators
+from market_regime import get_market_regime
+from technical_indicators import (
+    align_daily_with_realtime,
+    calculate_indicators,
+    compute_historical_avg_volume,
+)
 
 
 def _is_main_board(code: str) -> bool:
@@ -111,11 +116,17 @@ def _analyze_overnight(candidate: Dict[str, Any], now: datetime) -> Dict[str, An
         daily = get_daily_kline(candidate['code'], count=60)
         if daily is None or len(daily) < 20:
             raise ValueError('日K数据不足')
+        rt_mock = {
+            'current_price': candidate['current_price'],
+            'volume': candidate.get('volume'),
+            'date': now.strftime('%Y-%m-%d'),
+        }
+        daily, historical_daily = align_daily_with_realtime(daily, rt_mock, trade_date_str=now.strftime('%Y-%m-%d'))
         daily = calculate_indicators(daily)
         latest = daily.iloc[-1]
         ma5 = _number(latest.get('MA5'))
         close = candidate['current_price']
-        avg_volume = _number(daily['volume'].tail(20).mean())
+        avg_volume = compute_historical_avg_volume(historical_daily, window=20)
         projected_volume = (candidate.get('volume') or 0) / _session_progress(now)
         projected_volume_ratio = projected_volume / avg_volume if avg_volume else None
         memory = _has_limit_memory(daily, candidate['code'], lookback=5)
@@ -204,6 +215,17 @@ def scan_overnight(top_n: int = 5) -> dict:
         item['rank'] = index
 
     afternoon_ready = now.hour > 14 or (now.hour == 14 and now.minute >= 20)
+    regime = {}
+    try:
+        regime = get_market_regime()
+    except Exception:
+        regime = {}
+    if regime.get('regime_code') == 'ebb_tide':
+        for item in candidates:
+            item['actionable'] = False
+            item['recommended'] = False
+            item['risk_flags'] = (['市场处于退潮期，隔夜接力易核按钮，建议观望'] + item.get('risk_flags', []))[:4]
+
     return {
         'strategy': 'overnight',
         'description': '尾盘筛选隔夜强势票，默认次日竞价/开盘卖出',
@@ -221,6 +243,7 @@ def scan_overnight(top_n: int = 5) -> dict:
         'preselected_count': len(preselected),
         'count': len(candidates),
         'actionable_count': sum(1 for item in candidates if item['actionable']),
+        'market_regime': regime,
         'stocks': candidates,
         'rules': {
             'gain_band': '当日涨幅 2.5%–6%',
