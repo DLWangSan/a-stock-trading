@@ -24,6 +24,13 @@ STRATEGY_AGENT_NAMES = {
         '看空Agent',
     ],
     'four_lights': CORE_AGENT_NAMES,
+    'portfolio': [
+        '缠论结构Agent',
+        '日内做T Agent',
+        '技术分析Agent',
+        '资金流Agent',
+        '看空Agent',
+    ],
     'overnight': [
         '技术分析Agent',
         '资金流Agent',

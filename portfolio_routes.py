@@ -8,6 +8,7 @@ from flask import jsonify, request
 
 from data_fetchers import get_realtime_data
 from models import Position, SessionLocal, Watchlist
+from portfolio_advisor import build_portfolio_advice
 from portfolio_service import (
     RISK_LEVELS,
     STYLE_META,
@@ -255,5 +256,17 @@ def register_portfolio_routes(app):
         except Exception as e:
             db.rollback()
             return jsonify({'success': False, 'error': str(e)}), 500
+        finally:
+            db.close()
+
+    @app.route('/api/portfolio/advice', methods=['GET'])
+    def get_portfolio_advice_api():
+        """实时生成每只持仓的确定性回本测算、做T区间与移动止盈建议。"""
+        db = SessionLocal()
+        try:
+            advice = build_portfolio_advice(db)
+            return jsonify({'success': True, 'data': advice})
+        except Exception as e:
+            return jsonify({'success': False, 'error': f'持仓诊断计算失败: {str(e)}'}), 500
         finally:
             db.close()

@@ -33,6 +33,7 @@ from four_lights_strategy import scan_four_lights
 from overnight_strategy import scan_overnight
 from market_context_service import build_market_sentiment_context
 from market_regime import format_market_regime_for_ai, get_market_regime
+from portfolio_advisor import build_portfolio_advice, format_portfolio_advice_for_ai
 from portfolio_service import build_ai_portfolio_context
 from strategy_scorer import rank_strong_stocks
 from strategy_multi_select import (
@@ -1450,30 +1451,67 @@ def register_routes(app):
 
             portfolio_context = build_ai_portfolio_context(db)
             market_context = build_market_sentiment_context()
-            stock_blocks = []
-            for position in positions:
+
+            def _fetch_holding_bundle(pos):
+                daily = None
+                min30 = None
+                timeline = None
+                realtime = None
+                money_flow = None
                 try:
-                    # 组合分析只取可靠且快速的价量、日K指标和当日资金，
-                    # 避免单只股票基本面/行业接口超时拖慢整个账户分析。
-                    daily = get_daily_kline(position.code, count=120)
+                    daily = get_daily_kline(pos.code, count=150)
                     if daily is not None and len(daily) > 0:
                         daily = calculate_indicators(daily)
+                except Exception:
+                    daily = None
+                try:
+                    min30 = get_minute_kline(pos.code, scale=30, datalen=160)
+                except Exception:
+                    min30 = None
+                try:
+                    timeline = get_timeline_data(pos.code)
+                except Exception:
+                    timeline = None
+                try:
+                    realtime = get_realtime_data(pos.code)
+                except Exception:
+                    realtime = None
+                try:
+                    money_flow = get_money_flow(pos.code)
+                except Exception:
+                    money_flow = None
+                return pos, {
+                    'realtime': realtime,
+                    'daily': daily,
+                    'min30': min30,
+                    'timeline': timeline,
+                    'money_flow': money_flow,
+                }
+
+            preloaded_bundles = {}
+            stock_blocks = []
+            with ThreadPoolExecutor(max_workers=min(4, len(positions))) as fetch_pool:
+                for pos, bundle in fetch_pool.map(_fetch_holding_bundle, positions):
+                    preloaded_bundles[pos.code] = bundle
                     stock_data = {
-                        'code': position.code,
-                        'realtime': get_realtime_data(position.code),
-                        'daily': daily,
-                        'money_flow': get_money_flow(position.code),
+                        'code': pos.code,
+                        'realtime': bundle['realtime'],
+                        'daily': bundle['daily'],
+                        'minute_30': bundle['min30'],
+                        'money_flow': bundle['money_flow'],
                     }
-                    stock_blocks.append(
-                        f"持仓 {position.name or position.code}({position.code}):\n"
-                        f"{format_for_ai(stock_data)}"
-                    )
-                except Exception as exc:
-                    stock_blocks.append(
-                        f"持仓 {position.name or position.code}({position.code}): "
-                        f"走势数据获取失败 {str(exc)}"
-                    )
+                    try:
+                        stock_blocks.append(
+                            f"持仓 {pos.name or pos.code}({pos.code}):\n"
+                            f"{format_for_ai(stock_data)}"
+                        )
+                    except Exception as exc:
+                        stock_blocks.append(
+                            f"持仓 {pos.name or pos.code}({pos.code}): 数据格式化异常 {str(exc)}"
+                        )
             holding_market_data = '\n\n'.join(stock_blocks)
+            advice_report = build_portfolio_advice(db, preloaded_bundles=preloaded_bundles)
+            advice_context = format_portfolio_advice_for_ai(advice_report)
 
             default_model_map = {
                 'openai': 'gpt-3.5-turbo',
@@ -1509,10 +1547,10 @@ def register_routes(app):
                 (
                     agent,
                     f"{agent.prompt}\n\n{common_instruction}\n\n"
-                    f"{market_context}\n\n{portfolio_context}\n\n"
+                    f"{market_context}\n\n{portfolio_context}\n\n{advice_context}\n\n"
                     f"All Holding Market Data:\n{holding_market_data}\n\n"
                     "Output your portfolio-level analysis in Chinese. For every holding state a clear action, "
-                    "position change and trigger condition.",
+                    "concrete price levels, whole-lot change (手数), breakeven/profit strategy and invalidation condition.",
                 )
                 for agent in agents
             ]
@@ -1558,14 +1596,18 @@ def register_routes(app):
             )
             final_prompt = (
                 "You are the chief portfolio manager. Produce one decisive Chinese Markdown account action plan.\n"
-                "Reconcile the agent opinions with actual account constraints and current market sentiment.\n"
-                "Required sections: 市场环境、账户体检、持仓逐只操作表、操作优先级、现金与仓位安排、"
-                "做T计划、风险与失效条件。\n"
-                "The holding table must include current position percentage, action, quantity or percentage change "
-                "(prefer 手 / lots of 100 shares), "
-                "price trigger, stop loss, take profit and validity period. NO TRADE is allowed. "
-                "Never suggest non-lot quantities such as 50 shares.\n\n"
-                f"{market_context}\n\n{portfolio_context}\n\n"
+                "Reconcile the agent opinions with actual account constraints, deterministic advisor math, and current market sentiment.\n"
+                "Required sections:\n"
+                "1. 市场环境\n"
+                "2. 账户体检\n"
+                "3. 持仓逐只操作表\n"
+                "4. 《亏损股回本路线图（补仓/做T/换股）》— 针对每只亏损股给出明确路径：当前还需涨%回本、允许补仓时的具体价格与整手数及摊薄后新成本（若禁止补仓须说明原因）、日内做T买卖价格区间与预计回本次数、或反抽减仓/破位止损换股价位\n"
+                "5. 《盈利股利润最大化与移动止盈表》— 针对每只盈利股给出移动保本/止盈线（如成本+1%/MA10/30m中枢上轨）、锁仓吃主升 vs 分批落袋手数与目标价\n"
+                "6. 操作优先级与挂单清单（按可执行性排序的今日/次日明确挂单价格与手数）\n"
+                "7. 风险与失效条件\n"
+                "Strict constraints: respect T+1 available quantity, whole lots (手, multiples of 100 shares), "
+                "never invent cash beyond available budget, never violate the forbidden-add safety gate.\n\n"
+                f"{market_context}\n\n{portfolio_context}\n\n{advice_context}\n\n"
                 f"All Holding Market Data:\n{holding_market_data}\n\n"
                 f"Agent Opinions:\n{transcript}"
             )
@@ -2232,8 +2274,9 @@ def register_routes(app):
             strategy = str(body.get('strategy') or 'chan')
             days = max(90, min(int(body.get('days', 180)), 360))
             stop_loss_pct = max(1.0, min(float(body.get('stop_loss_pct', 6.0)), 20.0))
-            take_profit_pct = max(2.0, min(float(body.get('take_profit_pct', 12.0)), 50.0))
-            max_hold_days = max(2, min(int(body.get('max_hold_days', 8)), 30))
+            take_profit_pct = max(2.0, min(float(body.get('take_profit_pct', 18.0)), 50.0))
+            max_hold_days = max(2, min(int(body.get('max_hold_days', 20)), 45))
+            signal_mode = str(body.get('signal_mode') or '2b_3b')
             result = run_strategy_backtest(
                 codes=codes,
                 strategy=strategy,
@@ -2241,6 +2284,7 @@ def register_routes(app):
                 stop_loss_pct=stop_loss_pct,
                 take_profit_pct=take_profit_pct,
                 max_hold_days=max_hold_days,
+                signal_mode=signal_mode,
             )
             return jsonify({'success': True, 'data': result})
         except ValueError as exc:

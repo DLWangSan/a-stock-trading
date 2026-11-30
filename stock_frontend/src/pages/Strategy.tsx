@@ -74,6 +74,7 @@ export default function Strategy() {
   const [overnightError, setOvernightError] = useState<string | null>(null);
   const [backtestCodes, setBacktestCodes] = useState('600519,000001,300750');
   const [backtestStrategy, setBacktestStrategy] = useState<'chan' | 'four_lights'>('chan');
+  const [backtestSignalMode, setBacktestSignalMode] = useState<'2b_3b' | '3b' | '2b' | 'all'>('2b_3b');
   const [backtestLoading, setBacktestLoading] = useState(false);
   const [backtestError, setBacktestError] = useState<string | null>(null);
   const [backtestResult, setBacktestResult] = useState<BacktestResult | null>(null);
@@ -193,6 +194,9 @@ export default function Strategy() {
         codes,
         strategy: backtestStrategy,
         days: 180,
+        take_profit_pct: 18,
+        max_hold_days: 20,
+        signal_mode: backtestStrategy === 'chan' ? backtestSignalMode : undefined,
       });
       setBacktestResult(res);
     } catch (e) {
@@ -905,6 +909,18 @@ export default function Strategy() {
             <option value="chan">缠论二买/三买策略</option>
             <option value="four_lights">四灯共振策略</option>
           </select>
+          {backtestStrategy === 'chan' && (
+            <select
+              value={backtestSignalMode}
+              onChange={(e) => setBacktestSignalMode(e.target.value as '2b_3b' | '3b' | '2b' | 'all')}
+              className="rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm dark:border-gray-600 dark:bg-gray-700"
+            >
+              <option value="2b_3b">仅 2B+3B (默认推荐)</option>
+              <option value="3b">仅 3B (主升突破)</option>
+              <option value="2b">仅 2B (缩量低吸)</option>
+              <option value="all">全部 (含1B抄底)</option>
+            </select>
+          )}
           <button
             type="button"
             onClick={() => void handleRunBacktest()}
@@ -939,6 +955,21 @@ export default function Strategy() {
                 <div className="text-lg font-bold text-amber-600">{backtestResult.summary.worst_stock_drawdown_pct}%</div>
               </div>
             </div>
+            {backtestResult.signal_breakdown && Object.keys(backtestResult.signal_breakdown).length > 0 && (
+              <div className="flex flex-wrap items-center gap-2 rounded-lg border border-indigo-100 bg-indigo-50/60 p-3 text-xs dark:border-indigo-900 dark:bg-indigo-950/30">
+                <span className="font-semibold text-indigo-800 dark:text-indigo-200">信号胜率拆解：</span>
+                {Object.entries(backtestResult.signal_breakdown).map(([sig, stat]) => (
+                  <span key={sig} className="rounded bg-white px-2.5 py-1 font-medium text-gray-700 shadow-sm dark:bg-gray-800 dark:text-gray-200">
+                    {sig}: {stat.count}笔 · 胜率 {stat.win_rate_pct}% · 均益 {stat.avg_return_pct >= 0 ? '+' : ''}{stat.avg_return_pct}%
+                  </span>
+                ))}
+                {backtestResult.recommendation && (
+                  <div className="mt-1 w-full text-indigo-700 dark:text-indigo-300">
+                    策略建议：{backtestResult.recommendation}
+                  </div>
+                )}
+              </div>
+            )}
             {backtestResult.recent_trades.length > 0 && (
               <div className="overflow-x-auto text-xs">
                 <table className="min-w-full divide-y divide-gray-200 dark:divide-gray-700">
@@ -1185,7 +1216,7 @@ function ChanResults({
                         ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300'
                         : 'bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300'
                     }`}>
-                      {stock.chan_signal} · {stock.actionable ? '可操作' : '观察'}
+                      {stock.chan_signal} · {stock.action_stance || (stock.actionable ? '可操作' : '观察')}
                     </span>
                   </span>
                   <span className="text-sm text-gray-500">
@@ -1208,6 +1239,12 @@ function ChanResults({
                 止损参考：{stock.details.stop_loss_ref ?? '--'} · 目标参考：{stock.details.target_ref ?? '--'}
                 {' '}· 近20日涨停：{stock.details.recent_limit_days_20d ?? 0}次
               </div>
+              {(stock.entry_zone || stock.action_hint) && (
+                <div className="mt-1 rounded bg-emerald-50 px-2.5 py-1.5 font-medium text-emerald-800 dark:bg-emerald-900/20 dark:text-emerald-200">
+                  {stock.entry_zone && stock.entry_zone.length === 2 ? `建议买点 [${stock.entry_zone[0]} ~ ${stock.entry_zone[1]}] · ` : ''}
+                  {stock.action_hint || ''}
+                </div>
+              )}
             </div>
             {stock.score_reasons.length > 0 && (
               <p className="mt-2 text-xs text-emerald-700 dark:text-emerald-300">亮点：{stock.score_reasons.join('；')}</p>

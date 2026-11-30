@@ -19,6 +19,13 @@ export const STRATEGY_AGENT_NAMES: Record<string, string[]> = {
     '看空Agent',
   ],
   four_lights: CORE_AGENT_NAMES,
+  portfolio: [
+    '缠论结构Agent',
+    '日内做T Agent',
+    '技术分析Agent',
+    '资金流Agent',
+    '看空Agent',
+  ],
   overnight: [
     '技术分析Agent',
     '资金流Agent',
@@ -33,6 +40,7 @@ export const STRATEGY_LABELS: Record<string, string> = {
   chan: '缠论多周期共振',
   strong: '强势股接力',
   four_lights: '四灯共振短线',
+  portfolio: '持仓回本与止盈组合',
   overnight: '尾盘隔夜超短',
 };
 

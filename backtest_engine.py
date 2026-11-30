@@ -25,13 +25,22 @@ def _calc_fee(amount: float, is_sell: bool) -> float:
     return max(amount * rate, MIN_FEE)
 
 
-def _chan_entry_signal(window_df: pd.DataFrame) -> Optional[Dict[str, Any]]:
+SIGNAL_MODE_MAP: Dict[str, set] = {
+    '2b_3b': {'3B', '3B_FORMING', '2B'},
+    '3b': {'3B', '3B_FORMING'},
+    '2b': {'2B'},
+    'all': {'3B', '3B_FORMING', '2B', '1B'},
+}
+
+
+def _chan_entry_signal(window_df: pd.DataFrame, signal_mode: str = '2b_3b') -> Optional[Dict[str, Any]]:
+    allowed = SIGNAL_MODE_MAP.get(signal_mode, SIGNAL_MODE_MAP['2b_3b'])
     res = analyze_chan_timeframe(window_df, timeframe='daily')
     if not res.get('available'):
         return None
     ev = res.get('evaluation') or {}
     sig = ev.get('primary_signal')
-    if sig not in {'3B', '3B_FORMING', '2B', '1B'}:
+    if sig not in allowed:
         return None
     return {
         'signal': sig,
@@ -72,18 +81,20 @@ def backtest_single_stock(
     strategy: str = 'chan',
     initial_capital: float = 100_000.0,
     stop_loss_pct: float = 6.0,
-    take_profit_pct: float = 12.0,
-    max_hold_days: int = 8,
+    take_profit_pct: float = 18.0,
+    max_hold_days: int = 20,
     warmup: int = 50,
+    signal_mode: str = '2b_3b',
 ) -> Dict[str, Any]:
-    """对单只股票的日线DataFrame执行无未来函数逐日回测（T+1约束）。"""
+    """对单只股票的日线DataFrame执行无未来函数逐日回测（T+1与缠论移动止盈约束）。"""
     if df is None or len(df) <= warmup + 5:
-        return {'code': code, 'trades': [], 'final_equity': initial_capital, 'return_pct': 0.0}
+        return {'code': code, 'trades': [], 'final_equity': initial_capital, 'return_pct': 0.0, 'max_drawdown_pct': 0.0}
 
     work = calculate_indicators(df.copy().reset_index(drop=True))
     cash = float(initial_capital)
     shares = 0
     entry_price = 0.0
+    peak_price = 0.0
     entry_idx = -1
     entry_date = ''
     entry_signal = ''
@@ -100,20 +111,34 @@ def backtest_single_stock(
 
         # T+1：持仓至少持有到次日（i > entry_idx）方可卖出
         if shares > 0 and i > entry_idx:
+            peak_price = max(peak_price, high)
             hold_days = i - entry_idx
             fixed_stop = entry_price * (1.0 - stop_loss_pct / 100.0)
-            stop_price = max(fixed_stop, struct_stop) if struct_stop and struct_stop < entry_price else fixed_stop
+            stop_price = max(fixed_stop, struct_stop) if struct_stop and 0 < struct_stop < entry_price else fixed_stop
+            if peak_price >= entry_price * 1.06:
+                stop_price = max(stop_price, entry_price * 1.005)
+            ma10 = row.get('MA10')
+            if peak_price >= entry_price * 1.10:
+                if ma10 is not None and not pd.isna(ma10) and float(ma10) > entry_price:
+                    stop_price = max(stop_price, float(ma10) * 0.992)
+                stop_price = max(stop_price, peak_price * 0.92)
             target_price = entry_price * (1.0 + take_profit_pct / 100.0)
 
             exit_reason = None
             exit_price = close
             if low <= stop_price:
-                exit_reason = '止损'
+                exit_reason = '移动止盈/保本' if stop_price >= entry_price else '止损'
                 exit_price = min(close, stop_price)
             elif high >= target_price:
                 exit_reason = '止盈'
                 exit_price = max(close, target_price)
-            elif hold_days >= max_hold_days:
+            elif strategy == 'chan' and hold_days >= 2:
+                chan_cur = analyze_chan_timeframe(work.iloc[:i + 1], timeframe='daily')
+                ev_cur = chan_cur.get('evaluation') or {}
+                if ev_cur.get('primary_signal') in {'1S', '3S'} and (close / entry_price - 1.0) >= 0.02:
+                    exit_reason = f"缠论{ev_cur.get('primary_signal')}兑现"
+                    exit_price = close
+            if not exit_reason and hold_days >= max_hold_days:
                 exit_reason = '到期平仓'
                 exit_price = close
 
@@ -138,12 +163,13 @@ def backtest_single_stock(
                 })
                 shares = 0
                 struct_stop = None
+                peak_price = 0.0
 
-        # 空仓且当日无仓位时，用截止昨日/今日收盘切片判断入场（以收盘价模拟尾盘执行）
+        # 空仓且当日无仓位时，用截止今日收盘切片判断入场（尾盘确认后执行）
         if shares == 0 and i < len(work) - 1:
             window = work.iloc[:i + 1]
             sig_info = (
-                _chan_entry_signal(window)
+                _chan_entry_signal(window, signal_mode=signal_mode)
                 if strategy == 'chan'
                 else _four_lights_entry_signal(window)
             )
@@ -157,6 +183,7 @@ def backtest_single_stock(
                         cash -= (gross + fee)
                         shares = max_shares
                         entry_price = close
+                        peak_price = high
                         entry_idx = i
                         entry_date = date_str
                         entry_signal = sig_info['signal']
@@ -182,16 +209,37 @@ def backtest_single_stock(
     }
 
 
+def _summarize_trades(trade_list: List[Dict[str, Any]]) -> Dict[str, Any]:
+    total = len(trade_list)
+    if not total:
+        return {'count': 0, 'win_rate_pct': 0.0, 'avg_return_pct': 0.0, 'profit_factor': 0.0}
+    wins = [t for t in trade_list if t['return_pct'] > 0]
+    losses = [t for t in trade_list if t['return_pct'] <= 0]
+    win_rate = round(len(wins) / total * 100.0, 1)
+    avg_ret = round(sum(t['return_pct'] for t in trade_list) / total, 2)
+    avg_win = sum(t['return_pct'] for t in wins) / len(wins) if wins else 0.0
+    avg_loss = abs(sum(t['return_pct'] for t in losses) / len(losses)) if losses else 0.0
+    pf = round(avg_win / avg_loss, 2) if avg_loss > 0 else (round(avg_win, 2) if avg_win > 0 else 0.0)
+    return {
+        'count': total,
+        'win_rate_pct': win_rate,
+        'avg_return_pct': avg_ret,
+        'profit_factor': pf,
+    }
+
+
 def run_strategy_backtest(
     codes: List[str],
     strategy: str = 'chan',
     days: int = 180,
     stop_loss_pct: float = 6.0,
-    take_profit_pct: float = 12.0,
-    max_hold_days: int = 8,
+    take_profit_pct: float = 18.0,
+    max_hold_days: int = 20,
+    signal_mode: str = '2b_3b',
 ) -> Dict[str, Any]:
-    """对一组股票执行历史回测并汇总胜率、平均收益、盈亏比与最大回撤。"""
+    """对一组股票执行历史回测并汇总胜率、平均收益、盈亏比、信号拆解与最大回撤。"""
     strategy_key = 'chan' if strategy == 'chan' else 'four_lights'
+    resolved_mode = signal_mode if signal_mode in SIGNAL_MODE_MAP else '2b_3b'
     clean_codes = [str(c).strip() for c in codes if str(c).strip().isdigit() and len(str(c).strip()) == 6][:10]
     if not clean_codes:
         raise ValueError('请提供至少1只6位A股代码用于回测')
@@ -208,6 +256,7 @@ def run_strategy_backtest(
             stop_loss_pct=stop_loss_pct,
             take_profit_pct=take_profit_pct,
             max_hold_days=max_hold_days,
+            signal_mode=resolved_mode,
         )
         per_stock.append({
             'code': code,
@@ -217,16 +266,35 @@ def run_strategy_backtest(
         })
         all_trades.extend(res['trades'])
 
-    total_trades = len(all_trades)
-    wins = [t for t in all_trades if t['return_pct'] > 0]
-    losses = [t for t in all_trades if t['return_pct'] <= 0]
-    win_rate = round(len(wins) / total_trades * 100.0, 1) if total_trades else 0.0
-    avg_return = round(sum(t['return_pct'] for t in all_trades) / total_trades, 2) if total_trades else 0.0
-    avg_win = sum(t['return_pct'] for t in wins) / len(wins) if wins else 0.0
-    avg_loss = abs(sum(t['return_pct'] for t in losses) / len(losses)) if losses else 0.0
-    profit_factor = round(avg_win / avg_loss, 2) if avg_loss > 0 else (round(avg_win, 2) if avg_win > 0 else 0.0)
+    total_stats = _summarize_trades(all_trades)
     basket_return = round(sum(s['return_pct'] for s in per_stock) / len(per_stock), 2) if per_stock else 0.0
     max_dd = max((s['max_drawdown_pct'] for s in per_stock), default=0.0)
+
+    signal_breakdown: Dict[str, Any] = {}
+    grouped: Dict[str, List[Dict[str, Any]]] = {}
+    for trade in all_trades:
+        grouped.setdefault(trade.get('signal') or 'UNKNOWN', []).append(trade)
+    for sig_key, sig_trades in grouped.items():
+        signal_breakdown[sig_key] = _summarize_trades(sig_trades)
+
+    s_3b = signal_breakdown.get('3B') or {'count': 0, 'win_rate_pct': 0.0, 'avg_return_pct': 0.0}
+    s_2b = signal_breakdown.get('2B') or {'count': 0, 'win_rate_pct': 0.0, 'avg_return_pct': 0.0}
+    if strategy_key == 'chan':
+        if s_3b['count'] > 0 and s_2b['count'] > 0:
+            if s_3b['avg_return_pct'] > s_2b['avg_return_pct']:
+                recommendation = (
+                    f"本组标的中 3B 平均收益({s_3b['avg_return_pct']:+.2f}%) 优于 2B({s_2b['avg_return_pct']:+.2f}%)；"
+                    "顺势主升阶段优先三买，震荡筑底阶段优先二买缩量回踩。"
+                )
+            else:
+                recommendation = (
+                    f"本组标的中 2B 胜率({s_2b['win_rate_pct']}%) / 平均收益({s_2b['avg_return_pct']:+.2f}%) 更稳健；"
+                    "当前标的历史股性更适合低吸二买，三买需配合放量突破与大盘主升过滤。"
+                )
+        else:
+            recommendation = "2B适合震荡筑底缩量低吸（止损窄、容错高），3B适合主升突破（爆发强但忌缩量假突破）；默认推荐仅跑 2B+3B 避免1B接飞刀。"
+    else:
+        recommendation = "四灯共振适合均线多头排列的趋势波段持有。"
 
     return {
         'strategy': strategy_key,
@@ -235,18 +303,21 @@ def run_strategy_backtest(
             'stop_loss_pct': stop_loss_pct,
             'take_profit_pct': take_profit_pct,
             'max_hold_days': max_hold_days,
+            'signal_mode': resolved_mode if strategy_key == 'chan' else 'all',
             't_plus_1': True,
             'lot_size': LOT_SIZE,
         },
         'summary': {
             'stock_count': len(clean_codes),
-            'total_trades': total_trades,
-            'win_rate_pct': win_rate,
-            'avg_trade_return_pct': avg_return,
-            'profit_factor': profit_factor,
+            'total_trades': total_stats['count'],
+            'win_rate_pct': total_stats['win_rate_pct'],
+            'avg_trade_return_pct': total_stats['avg_return_pct'],
+            'profit_factor': total_stats['profit_factor'],
             'avg_portfolio_return_pct': basket_return,
             'worst_stock_drawdown_pct': round(max_dd, 2),
         },
+        'signal_breakdown': signal_breakdown,
+        'recommendation': recommendation,
         'per_stock': per_stock,
         'recent_trades': sorted(all_trades, key=lambda x: x['exit_date'], reverse=True)[:20],
     }

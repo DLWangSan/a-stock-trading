@@ -225,7 +225,15 @@ export default function StockDetail() {
                   <div>
                     结构参考：支撑 {tf.evaluation?.support_level ?? '--'} · 阻力 {tf.evaluation?.resistance_level ?? '--'}
                     {tf.evaluation?.stop_loss_ref != null ? ` · 止损参考 ${tf.evaluation.stop_loss_ref}` : ''}
+                    {tf.evaluation?.entry_zone && tf.evaluation.entry_zone.length === 2
+                      ? ` · 买点区间 [${tf.evaluation.entry_zone[0]} ~ ${tf.evaluation.entry_zone[1]}]`
+                      : ''}
                   </div>
+                  {tf.evaluation?.action_hint && (
+                    <div className="mt-1 rounded bg-indigo-50 px-2.5 py-1.5 text-xs font-medium text-indigo-800 dark:bg-indigo-900/30 dark:text-indigo-200">
+                      操作提示：{tf.evaluation.action_hint}
+                    </div>
+                  )}
                 </div>
               </div>
             ))}

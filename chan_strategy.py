@@ -115,8 +115,10 @@ def _analyze_chan_candidate(
         m30_zs = chan['min30'].get('latest_zhongshu')
 
         chan_signal = d_eval.get('primary_signal') or 'NONE'
+        active_eval = d_eval
         if chan_signal == 'NONE' and m30_eval.get('primary_signal') in {'3B', '3B_FORMING', '2B', '1B', 'ZS_SUPPORT'}:
             chan_signal = f"30m_{m30_eval['primary_signal']}"
+            active_eval = m30_eval
         resonance_type = res.get('type') or 'NONE'
 
         # 1) 缠论结构分（最高 45 分）
@@ -183,8 +185,10 @@ def _analyze_chan_candidate(
         score += min(25.0, vp_score)
 
         # 止损与盈亏比（用缠论中枢/分型低点自动定止损）
-        stop_loss_ref = d_eval.get('stop_loss_ref') or m30_eval.get('stop_loss_ref')
-        target_ref = d_eval.get('target_ref') or m30_eval.get('target_ref')
+        stop_loss_ref = active_eval.get('stop_loss_ref') or d_eval.get('stop_loss_ref') or m30_eval.get('stop_loss_ref')
+        target_ref = active_eval.get('target_ref') or d_eval.get('target_ref') or m30_eval.get('target_ref')
+        entry_zone = active_eval.get('entry_zone') or d_eval.get('entry_zone') or m30_eval.get('entry_zone')
+        action_hint = active_eval.get('action_hint') or d_eval.get('action_hint') or m30_eval.get('action_hint') or ''
         if stop_loss_ref and target_ref and close > stop_loss_ref:
             risk_pct = (close - stop_loss_ref) / close
             reward_pct = (target_ref - close) / close
@@ -202,6 +206,8 @@ def _analyze_chan_candidate(
             'min30_zs_zg': m30_zs['zg'] if m30_zs else None,
             'stop_loss_ref': stop_loss_ref,
             'target_ref': target_ref,
+            'entry_zone': entry_zone,
+            'action_hint': action_hint,
             'risk_reward_ratio': risk_reward_ratio,
             'atr14_pct': round(atr_pct, 2) if atr_pct is not None else None,
             'projected_volume_ratio': round(projected_vol_ratio, 2) if projected_vol_ratio is not None else None,
@@ -268,10 +274,38 @@ def _analyze_chan_candidate(
         and regime_code != 'ebb_tide'
     )
 
+    entry_zone = details.get('entry_zone')
+    action_hint = details.get('action_hint') or ''
+    if not checks['no_top_risk'] or regime_code == 'ebb_tide':
+        action_stance = '退潮/风险回避'
+    elif actionable and chan_signal in {'3B', '2B', '30m_3B', '30m_2B'}:
+        if isinstance(entry_zone, (list, tuple)) and len(entry_zone) == 2 and candidate['current_price'] > entry_zone[1] * 1.01:
+            action_stance = '等待回踩低吸'
+        else:
+            action_stance = '立即介入'
+    elif actionable:
+        action_stance = '回踩低吸'
+    else:
+        action_stance = '观察等待'
+
+    details['action_stance'] = action_stance
+    if not action_hint:
+        if entry_zone and len(entry_zone) == 2:
+            action_hint = f"{action_stance}：关注 {entry_zone[0]}~{entry_zone[1]} 区间，跌破 {details.get('stop_loss_ref') or '支撑位'} 止损"
+        else:
+            action_hint = f"{action_stance}：等待均线与中枢回踩确认"
+        details['action_hint'] = action_hint
+
     return {
         **{key: value for key, value in candidate.items() if not key.startswith('_')},
         'chan_signal': chan_signal,
         'resonance_type': resonance_type,
+        'action_stance': action_stance,
+        'entry_zone': entry_zone,
+        'action_hint': action_hint,
+        'stop_loss_ref': details.get('stop_loss_ref'),
+        'target_ref': details.get('target_ref'),
+        'risk_reward_ratio': details.get('risk_reward_ratio'),
         'checks': checks,
         'score': score,
         'actionable': actionable,

@@ -2,7 +2,7 @@ import { useState } from 'react';
 import type { FormEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from 'react-router-dom';
-import { stockAPI, type Position, type RiskLevel, type TradingProfile, type TradingStyle } from '../services/api';
+import { stockAPI, type PortfolioAdviceItem, type Position, type RiskLevel, type TradingProfile, type TradingStyle } from '../services/api';
 import { getDefaultAgentIds } from '../utils/agentSelection';
 
 const styleOptions: Array<{ value: TradingStyle; label: string; detail: string }> = [
@@ -30,6 +30,33 @@ const SELL_FEE_MIN = 5;
 const BUY_FEE_RATE = 0.00025;
 const BUY_FEE_MIN = 5;
 const LOT_SIZE = 100;
+
+const toneStyles: Record<PortfolioAdviceItem['action_tone'], { box: string; badge: string }> = {
+  danger: {
+    box: 'border-red-200 bg-red-50/70 dark:border-red-900 dark:bg-red-950/30',
+    badge: 'bg-red-600 text-white',
+  },
+  warning: {
+    box: 'border-amber-200 bg-amber-50/70 dark:border-amber-800 dark:bg-amber-950/30',
+    badge: 'bg-amber-600 text-white',
+  },
+  opportunity: {
+    box: 'border-emerald-200 bg-emerald-50/70 dark:border-emerald-800 dark:bg-emerald-950/30',
+    badge: 'bg-emerald-600 text-white',
+  },
+  info: {
+    box: 'border-sky-200 bg-sky-50/70 dark:border-sky-800 dark:bg-sky-950/30',
+    badge: 'bg-sky-600 text-white',
+  },
+  profit: {
+    box: 'border-rose-200 bg-rose-50/60 dark:border-rose-800 dark:bg-rose-950/20',
+    badge: 'bg-rose-600 text-white',
+  },
+  neutral: {
+    box: 'border-gray-200 bg-gray-50 dark:border-gray-700 dark:bg-gray-900/40',
+    badge: 'bg-gray-600 text-white',
+  },
+};
 
 function money(value?: number | null) {
   if (value == null || Number.isNaN(value)) return '--';
@@ -96,12 +123,21 @@ export default function PortfolioPage() {
     queryKey: ['portfolio'],
     queryFn: () => stockAPI.getPortfolio(),
   });
+  const { data: adviceData, isFetching: adviceLoading, refetch: refetchAdvice } = useQuery({
+    queryKey: ['portfolio-advice'],
+    queryFn: () => stockAPI.getPortfolioAdvice(),
+    enabled: Boolean(data?.positions?.length),
+    staleTime: 30000,
+  });
   const { data: agents = [] } = useQuery({
     queryKey: ['agents', 'enabled'],
     queryFn: () => stockAPI.getAgents(true),
   });
 
-  const refresh = () => queryClient.invalidateQueries({ queryKey: ['portfolio'] });
+  const refresh = () => Promise.all([
+    queryClient.invalidateQueries({ queryKey: ['portfolio'] }),
+    queryClient.invalidateQueries({ queryKey: ['portfolio-advice'] }),
+  ]);
 
   const submitPosition = async (event: FormEvent) => {
     event.preventDefault();
@@ -270,7 +306,7 @@ export default function PortfolioPage() {
     setAnalyzingAll(true);
     setError('');
     try {
-      const res = await stockAPI.startPortfolioAnalysis(getDefaultAgentIds(agents));
+      const res = await stockAPI.startPortfolioAnalysis(getDefaultAgentIds(agents, 5, 'portfolio'));
       navigate(`/ai-debate?job_id=${res.job_id}`);
     } catch (e) {
       setError(e instanceof Error ? e.message : '启动整体持仓分析失败');
@@ -295,6 +331,7 @@ export default function PortfolioPage() {
 
   const { profile, positions, summary } = data;
   const totalUp = (summary.total_profit || 0) >= 0;
+  const adviceByCode = new Map((adviceData?.items || []).map((item) => [item.code, item]));
 
   return (
     <div className="space-y-6 px-4 sm:px-0">
@@ -528,6 +565,100 @@ export default function PortfolioPage() {
                 <div>止损价 <strong>{money(position.stop_loss_price)}</strong></div>
               </div>
               {position.thesis && <p className="mt-3 text-sm text-gray-500 dark:text-gray-400">持仓逻辑：{position.thesis}</p>}
+              {(() => {
+                const advice = adviceByCode.get(position.code);
+                if (!advice) {
+                  return adviceLoading ? (
+                    <div className="mt-3 rounded-lg border border-dashed border-gray-200 p-3 text-xs text-gray-500 dark:border-gray-700">
+                      正在测算缠论结构、日内VWAP做T区间与回本/止盈路线...
+                    </div>
+                  ) : null;
+                }
+                const tone = toneStyles[advice.action_tone] || toneStyles.neutral;
+                const lv = advice.levels || {};
+                const tp = advice.t_trade_plan;
+                const ap = advice.add_position_plan;
+                return (
+                  <div className={`mt-4 rounded-xl border p-4 text-xs ${tone.box}`}>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${tone.badge}`}>
+                          {advice.action_badge}
+                        </span>
+                        {advice.chan && (
+                          <span className="rounded bg-white/80 px-2 py-0.5 font-medium text-gray-700 dark:bg-gray-800 dark:text-gray-200">
+                            日线 {advice.chan.daily_signal} · 30m {advice.chan.min30_signal}
+                          </span>
+                        )}
+                        {advice.status === 'loss' && advice.required_gain_pct != null && (
+                          <span className="font-semibold text-red-700 dark:text-red-300">
+                            回本需涨 +{advice.required_gain_pct}%（差 ¥{money(advice.breakeven_gap_yuan)}）
+                          </span>
+                        )}
+                        {advice.status === 'profit' && lv.trailing_stop != null && (
+                          <span className="font-semibold text-rose-700 dark:text-rose-300">
+                            移动止盈线 ¥{lv.trailing_stop} · 目标 ¥{lv.take_profit_target ?? '--'}
+                          </span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void refetchAdvice()}
+                        className="text-xs text-gray-500 underline hover:text-gray-700 dark:text-gray-400"
+                      >
+                        刷新测算
+                      </button>
+                    </div>
+                    <div className="mt-2 text-sm font-semibold text-gray-900 dark:text-white">
+                      {advice.headline_instruction}
+                    </div>
+                    {advice.action_steps?.length > 0 && (
+                      <ul className="mt-1.5 list-disc space-y-0.5 pl-4 text-gray-700 dark:text-gray-300">
+                        {advice.action_steps.map((step, idx) => (
+                          <li key={idx}>{step}</li>
+                        ))}
+                      </ul>
+                    )}
+                    <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                      {tp && (
+                        <div className="rounded-lg bg-white/80 p-2.5 dark:bg-gray-800/80">
+                          <div className="font-semibold text-gray-800 dark:text-gray-200">
+                            日内做T参考（可卖 {formatLots(position.available_quantity)} · VWAP ¥{lv.vwap ?? '--'}）
+                          </div>
+                          <div className="mt-1 text-gray-600 dark:text-gray-300">
+                            低吸 <strong>¥{tp.buy_zone_price}</strong> / 高抛 <strong>¥{tp.sell_zone_price}</strong>（建议 {tp.suggested_t_lots} 手）
+                            {tp.net_profit_per_cycle_yuan > 0 && ` · 单次净赚约 ¥${money(tp.net_profit_per_cycle_yuan)}`}
+                            {tp.estimated_cycles_to_breakeven ? ` · 约 ${tp.estimated_cycles_to_breakeven} 次回本` : ''}
+                          </div>
+                        </div>
+                      )}
+                      {advice.status === 'loss' && ap ? (
+                        <div className="rounded-lg bg-white/80 p-2.5 dark:bg-gray-800/80">
+                          <div className="font-semibold text-gray-800 dark:text-gray-200">
+                            {ap.allowed ? `补仓摊薄测算（当前最多可补 ${ap.max_add_lots} 手）` : `补仓受限：${ap.block_reason || '风控拦截'}`}
+                          </div>
+                          {ap.simulations?.length > 0 && (
+                            <div className="mt-1 space-y-0.5 text-gray-600 dark:text-gray-300">
+                              {ap.simulations.slice(0, 2).map((s) => (
+                                <div key={s.add_lots}>
+                                  +{s.add_lots}手（需 ¥{money(s.estimated_cash)}）：成本降至 <strong>¥{s.new_avg_cost}</strong>（回本需 +{s.new_required_gain_pct}%{s.within_budget ? '' : '·超额度'}）
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="rounded-lg bg-white/80 p-2.5 dark:bg-gray-800/80">
+                          <div className="font-semibold text-gray-800 dark:text-gray-200">关键防守与参考位</div>
+                          <div className="mt-1 text-gray-600 dark:text-gray-300">
+                            支撑 ¥{lv.support ?? '--'} · 阻力 ¥{lv.resistance ?? '--'} · MA10 ¥{lv.ma10 ?? '--'} · 移动防守 ¥{lv.trailing_stop ?? '--'}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
               <div className="mt-4 flex flex-wrap gap-2">
                 <button onClick={() => startAnalysis(position)} className="rounded-lg bg-purple-600 px-4 py-2 text-sm text-white hover:bg-purple-700">
                   AI 持仓分析

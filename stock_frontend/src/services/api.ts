@@ -247,6 +247,9 @@ export interface ChanTimeframeResult {
     resistance_level?: number | null;
     stop_loss_ref?: number | null;
     target_ref?: number | null;
+    entry_zone?: number[] | null;
+    risk_reward_ratio?: number | null;
+    action_hint?: string;
   };
 }
 
@@ -273,15 +276,99 @@ export interface ChanCandidate {
   turnover_rate: number;
   chan_signal: string;
   resonance_type: string;
+  action_stance?: string;
+  entry_zone?: number[] | null;
+  action_hint?: string;
+  stop_loss_ref?: number | null;
+  target_ref?: number | null;
+  risk_reward_ratio?: number | null;
   score: number;
   rank: number;
   actionable: boolean;
   recommended: boolean;
   checks: Record<'chan_structure' | 'no_top_risk' | 'volume_price' | 'capital_support', boolean>;
-  details: Record<string, number | string | null>;
+  details: Record<string, number | string | number[] | null>;
   score_reasons: string[];
   risk_flags: string[];
   holding_horizon: string;
+}
+
+export interface PortfolioAdviceSimulation {
+  add_lots: number;
+  add_shares: number;
+  estimated_cash: number;
+  new_avg_cost: number;
+  new_required_gain_pct: number;
+  new_position_pct?: number | null;
+  within_budget: boolean;
+}
+
+export interface PortfolioAdviceItem {
+  code: string;
+  name: string;
+  status: 'loss' | 'profit' | 'unavailable';
+  current_price?: number;
+  avg_cost?: number;
+  quantity?: number;
+  available_quantity?: number;
+  position_pct?: number;
+  profit_yuan?: number;
+  pnl_pct?: number;
+  required_gain_pct?: number;
+  breakeven_gap_yuan?: number;
+  action_badge: string;
+  action_tone: 'danger' | 'warning' | 'opportunity' | 'info' | 'profit' | 'neutral';
+  headline_instruction: string;
+  action_steps: string[];
+  levels?: {
+    vwap?: number | null;
+    ma5?: number | null;
+    ma10?: number | null;
+    ma20?: number | null;
+    atr14_pct?: number | null;
+    support?: number | null;
+    resistance?: number | null;
+    trailing_stop?: number | null;
+    take_profit_target?: number | null;
+    min30_zs_zd?: number | null;
+    min30_zs_zg?: number | null;
+  };
+  chan?: {
+    daily_signal: string;
+    min30_signal: string;
+    resonance_type: string;
+  };
+  capital_flow?: {
+    today_main_net_wan?: number | null;
+  };
+  t_trade_plan?: {
+    enabled: boolean;
+    max_t_lots: number;
+    suggested_t_lots: number;
+    buy_zone_price: number;
+    sell_zone_price: number;
+    net_profit_per_cycle_yuan: number;
+    cost_drop_per_cycle: number;
+    estimated_cycles_to_breakeven?: number | null;
+  };
+  add_position_plan?: {
+    allowed: boolean;
+    block_reason?: string | null;
+    max_add_lots: number;
+    usable_cash_for_stock: number;
+    simulations: PortfolioAdviceSimulation[];
+  };
+}
+
+export interface PortfolioAdvice {
+  generated_at: string;
+  market_regime: MarketRegime;
+  stats: {
+    total_holdings: number;
+    loss_count: number;
+    profit_count: number;
+  };
+  items: PortfolioAdviceItem[];
 }
 
 export interface ChanScan {
@@ -303,7 +390,7 @@ export interface ChanScan {
 export interface BacktestResult {
   strategy: string;
   days: number;
-  params: Record<string, number | boolean>;
+  params: Record<string, number | boolean | string>;
   summary: {
     stock_count: number;
     total_trades: number;
@@ -313,6 +400,13 @@ export interface BacktestResult {
     avg_portfolio_return_pct: number;
     worst_stock_drawdown_pct: number;
   };
+  signal_breakdown?: Record<string, {
+    count: number;
+    win_rate_pct: number;
+    avg_return_pct: number;
+    profit_factor: number;
+  }>;
+  recommendation?: string;
   per_stock: Array<{
     code: string;
     trade_count: number;
@@ -526,6 +620,11 @@ class StockAPI {
   // 持仓与交易画像
   async getPortfolio(): Promise<Portfolio> {
     const data = await this.request<{ success: boolean; data: Portfolio }>('/api/portfolio');
+    return data.data;
+  }
+
+  async getPortfolioAdvice(): Promise<PortfolioAdvice> {
+    const data = await this.request<{ success: boolean; data: PortfolioAdvice }>('/api/portfolio/advice');
     return data.data;
   }
 
@@ -862,6 +961,7 @@ class StockAPI {
     stop_loss_pct?: number;
     take_profit_pct?: number;
     max_hold_days?: number;
+    signal_mode?: '2b_3b' | '3b' | '2b' | 'all';
   }): Promise<BacktestResult> {
     const data = await this.request<{ success: boolean; data: BacktestResult }>('/api/strategy/backtest', {
       method: 'POST',

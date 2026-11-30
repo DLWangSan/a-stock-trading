@@ -347,10 +347,14 @@ def evaluate_chan_signals(
     current_price = float(df['close'].iloc[-1])
     last_bar_low = float(df['low'].iloc[-1])
     last_bar_high = float(df['high'].iloc[-1])
+    last_bar_open = float(df['open'].iloc[-1])
+    prev_bar_close = float(df['close'].iloc[-2]) if len(df) >= 2 else current_price
+    turning_up = (current_price >= last_bar_open) or (current_price > prev_bar_close)
 
     latest_zs = zhongshus[-1] if zhongshus else None
     last_bi = bis[-1] if bis else None
     prev_bi = bis[-2] if len(bis) >= 2 else None
+    bars_since_end = ((len(df) - 1) - int(last_bi['end_idx'])) if last_bi else 999
 
     position_vs_zs = 'no_zhongshu'
     if latest_zs:
@@ -367,8 +371,10 @@ def evaluate_chan_signals(
     signal_strength = 0.0
     stop_loss_ref = None
     target_ref = None
+    entry_zone = None
+    action_hint = '结构中性，等待明确分型与买点窗口'
 
-    # 1) 三买 (3B)：突破中枢上沿后回踩不进中枢
+    # 1) 严格三买 (3B)：放量突破中枢上沿后缩量回踩不进中枢，且处于刚拐头窗口内(<=6根K线)
     if latest_zs and last_bi and prev_bi:
         zg = latest_zs['zg']
         zd = latest_zs['zd']
@@ -377,48 +383,86 @@ def evaluate_chan_signals(
             and prev_bi['high'] > zg
             and last_bi['direction'] == 'down'
             and last_bi['end_idx'] >= latest_zs['end_idx']
+            and bars_since_end <= 6
+            and turning_up
         ):
-            # 回踩笔低点不跌破 ZG（允许极轻微0.5%毛刺且收盘站回ZG上方）
             strict_hold = last_bi['low'] >= zg
-            near_hold = last_bi['low'] >= zg * 0.995 and current_price > zg
+            near_hold = last_bi['low'] >= zg * 0.995 and current_price >= zg
             vol_shrink = (
-                last_bi['volume_avg'] <= prev_bi['volume_avg'] * 0.9
+                last_bi['volume_avg'] <= prev_bi['volume_avg'] * 0.95
                 if prev_bi['volume_avg'] > 0
                 else True
             )
-            if (strict_hold or near_hold) and current_price >= last_bi['low']:
+            not_chased = current_price <= last_bi['low'] * 1.07
+            if (strict_hold or near_hold) and current_price >= last_bi['low'] and not_chased and vol_shrink:
                 signals.append('3B')
                 primary_signal = '3B'
-                signal_strength = 88.0 if (strict_hold and vol_shrink) else 76.0
+                signal_strength = 90.0 if strict_hold else 80.0
                 stop_loss_ref = round(zg * 0.985, 2)
-                target_ref = round(max(prev_bi['high'], current_price * 1.08), 2)
-        # 2) 二买 (2B)：下行后首笔反弹，再次回踩不破前低
+                target_ref = round(max(prev_bi['high'] * 1.03, current_price * 1.10), 2)
+                entry_zone = [round(max(zg, last_bi['low']), 2), round(current_price * 1.015, 2)]
+                action_hint = f"三买(3B)确认窗口：可在 {entry_zone[0]}–{entry_zone[1]} 区间介入，跌破中枢上沿 {stop_loss_ref} 止损"
+
+        # 2) 严格二买 (2B)：前置波段低点/底背驰 -> 首笔有力反弹 -> 缩量回踩不破前低且拐头
         if not signals and len(bis) >= 3:
             b_down1, b_up, b_down2 = bis[-3], bis[-2], bis[-1]
+            recent_lows = [b['low'] for b in bis[-5:]]
+            is_swing_anchor = b_down1['low'] <= min(recent_lows) * 1.01
+            kinetic_weaker = (
+                b_down1['macd_area'] > 0 and b_down2['macd_area'] <= b_down1['macd_area'] * 0.88
+            )
+            meaningful_rebound = b_up['amplitude_pct'] >= 4.0
+            vol_pullback_ok = (
+                b_down2['volume_avg'] <= b_up['volume_avg'] * 0.95
+                if b_up['volume_avg'] > 0
+                else True
+            )
+            not_trapped_below_zs = current_price >= zd * 0.97
             if (
                 b_down1['direction'] == 'down'
                 and b_up['direction'] == 'up'
                 and b_down2['direction'] == 'down'
                 and b_down2['low'] > b_down1['low']
+                and b_down2['low'] < b_up['high']
+                and (is_swing_anchor or kinetic_weaker)
+                and meaningful_rebound
+                and vol_pullback_ok
+                and not_trapped_below_zs
+                and bars_since_end <= 6
+                and turning_up
                 and current_price >= b_down2['low']
+                and current_price <= b_down2['low'] * 1.06
             ):
                 signals.append('2B')
                 primary_signal = '2B'
-                signal_strength = 80.0 if (b_down2['macd_area'] < b_down1['macd_area'] * 0.85) else 70.0
+                signal_strength = 84.0 if kinetic_weaker else 76.0
                 stop_loss_ref = round(b_down1['low'] * 0.985, 2)
-                target_ref = round(latest_zs['zg'] if latest_zs and latest_zs['zg'] > current_price else b_up['high'] * 1.05, 2)
+                target_ref = round(max(b_up['high'] * 1.04, zg if zg > current_price else current_price * 1.08), 2)
+                entry_zone = [round(b_down2['low'], 2), round(current_price * 1.012, 2)]
+                action_hint = f"二买(2B)企稳窗口：回踩未破前低 {b_down1['low']:.2f}，可于 {entry_zone[0]}–{entry_zone[1]} 介入，止损 {stop_loss_ref}"
 
-        # 未成笔的盘中回踩三买检查：若最近完成的一笔是离开中枢的向上笔，而当前K线缩量回踩在ZG上方企稳
+        # 盘中未成笔但已缩量回踩在ZG上方企稳的准三买 (3B_FORMING)
         if not signals and last_bi['direction'] == 'up' and last_bi['high'] > zg:
             recent_tail = df.iloc[last_bi['end_idx']:]
-            if len(recent_tail) >= 2:
+            if 2 <= len(recent_tail) <= 7:
                 pullback_low = float(recent_tail['low'].min())
-                if pullback_low >= zg * 0.995 and current_price >= zg and current_price < last_bi['high']:
+                tail_vol = float(recent_tail.iloc[1:]['volume'].mean()) if len(recent_tail) > 1 else 0.0
+                vol_ok = (tail_vol <= last_bi['volume_avg'] * 0.9) if (last_bi['volume_avg'] > 0 and tail_vol > 0) else True
+                if (
+                    pullback_low >= zg * 0.995
+                    and current_price >= zg
+                    and current_price < last_bi['high']
+                    and current_price <= pullback_low * 1.045
+                    and vol_ok
+                    and turning_up
+                ):
                     signals.append('3B_FORMING')
                     primary_signal = '3B_FORMING'
-                    signal_strength = 74.0
+                    signal_strength = 78.0
                     stop_loss_ref = round(zg * 0.985, 2)
-                    target_ref = round(max(last_bi['high'] * 1.05, current_price * 1.06), 2)
+                    target_ref = round(max(last_bi['high'] * 1.06, current_price * 1.08), 2)
+                    entry_zone = [round(max(zg, pullback_low), 2), round(current_price * 1.01, 2)]
+                    action_hint = f"准三买缩量回踩：在 {entry_zone[0]}–{entry_zone[1]} 分批低吸，跌破 {stop_loss_ref} 止损"
 
         # 3) 三卖 (3S)：跌破中枢下沿后反抽不过ZD
         if (
@@ -431,43 +475,60 @@ def evaluate_chan_signals(
             signals.append('3S')
             if primary_signal == 'NONE':
                 primary_signal = '3S'
-                signal_strength = 20.0
+                signal_strength = 18.0
+                action_hint = f"三卖(3S)警示：反抽不过中枢下沿 {zd:.2f}，严禁盲目补仓，反抽应优先减仓避险"
 
-    # 4) 一买 / 一卖（背驰驱动）
+    # 4) 一买 / 一卖（背驰驱动，且要求刚进入止跌/拐头窗口）
     if divergence.get('bullish_divergence'):
         signals.append('1B')
-        if primary_signal == 'NONE':
+        if primary_signal == 'NONE' and bars_since_end <= 5 and turning_up:
             primary_signal = '1B'
-            signal_strength = 72.0
+            signal_strength = 70.0
             if last_bi:
                 stop_loss_ref = round(min(last_bi['low'], last_bar_low) * 0.98, 2)
                 target_ref = round(latest_zs['zd'] if latest_zs and latest_zs['zd'] > current_price else current_price * 1.06, 2)
+                entry_zone = [round(last_bi['low'], 2), round(current_price * 1.01, 2)]
+                action_hint = f"一买(1B)底背驰试错：仅轻仓博弈反弹，破前低 {stop_loss_ref} 严格止损"
 
     if divergence.get('bearish_divergence'):
         signals.append('1S')
         if primary_signal == 'NONE':
             primary_signal = '1S'
-            signal_strength = 25.0
+            signal_strength = 22.0
+            action_hint = "顶背驰(1S)衰减警示：盈利单建议分批兑现或上移止盈，不宜追高"
 
     # 5) 活跃中枢震荡低吸（中枢下沿ZD附近止跌）
     if primary_signal == 'NONE' and latest_zs:
         zd, zg = latest_zs['zd'], latest_zs['zg']
-        if zd * 0.99 <= current_price <= zd * 1.025 and last_bar_low <= zd * 1.015:
+        if zd * 0.99 <= current_price <= zd * 1.025 and last_bar_low <= zd * 1.015 and turning_up:
             signals.append('ZS_SUPPORT')
             primary_signal = 'ZS_SUPPORT'
-            signal_strength = 62.0
+            signal_strength = 64.0
             stop_loss_ref = round(latest_zs['dd'] * 0.985, 2)
             target_ref = round(zg, 2)
+            entry_zone = [round(zd * 0.995, 2), round(zd * 1.02, 2)]
+            action_hint = f"中枢下沿震荡低吸：支撑 {zd:.2f} 附近试错，看至上沿 {zg:.2f}，破 {stop_loss_ref} 止损"
+
+    risk_reward = None
+    if stop_loss_ref and target_ref and current_price > stop_loss_ref:
+        risk = current_price - stop_loss_ref
+        reward = target_ref - current_price
+        if risk > 0:
+            risk_reward = round(reward / risk, 2)
 
     return {
         'primary_signal': primary_signal,
         'signals': signals,
         'signal_strength': round(signal_strength, 1),
         'position_vs_zs': position_vs_zs,
+        'bars_since_last_bi': bars_since_end,
         'support_level': round(latest_zs['zd'], 2) if latest_zs else (round(last_bi['low'], 2) if last_bi else round(last_bar_low, 2)),
         'resistance_level': round(latest_zs['zg'], 2) if latest_zs else (round(last_bi['high'], 2) if last_bi else round(last_bar_high, 2)),
         'stop_loss_ref': stop_loss_ref,
         'target_ref': target_ref,
+        'entry_zone': entry_zone,
+        'risk_reward_ratio': risk_reward,
+        'action_hint': action_hint,
     }
 
 
@@ -611,10 +672,19 @@ def format_chan_for_ai(chan_result: Optional[Dict[str, Any]]) -> str:
         )
         if recent_bis:
             lines.append(f"  最近笔序列: {recent_bis}")
+        entry_zone = ev.get('entry_zone')
+        zone_text = (
+            f"[{entry_zone[0]}, {entry_zone[1]}]"
+            if isinstance(entry_zone, (list, tuple)) and len(entry_zone) == 2
+            else "N/A"
+        )
         lines.append(
             f"  背驰状态: {div.get('note', '无')}; "
             f"参考支撑={ev.get('support_level', 'N/A')}, 参考阻力={ev.get('resistance_level', 'N/A')}, "
-            f"结构止损参考={ev.get('stop_loss_ref', 'N/A')}"
+            f"结构止损参考={ev.get('stop_loss_ref', 'N/A')}, 建议买点区间={zone_text}, "
+            f"预估盈亏比={ev.get('risk_reward_ratio', 'N/A')}"
         )
+        if ev.get('action_hint'):
+            lines.append(f"  操作提示: {ev.get('action_hint')}")
 
     return '\n'.join(lines)
