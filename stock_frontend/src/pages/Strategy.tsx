@@ -75,7 +75,7 @@ export default function Strategy() {
   const [backtestCodes, setBacktestCodes] = useState('600519,000001,300750');
   const [backtestStrategy, setBacktestStrategy] = useState<'chan' | 'four_lights' | 'overnight' | 'strong_stocks'>('chan');
   const [backtestSignalMode, setBacktestSignalMode] = useState<'2b_3b' | '3b' | '2b' | 'all'>('2b_3b');
-  const [backtestExitTiming, setBacktestExitTiming] = useState<'auto' | 't1_open' | 't1_close' | 't2_open' | 't2_close' | 'trailing'>('trailing');
+  const [backtestExitTiming, setBacktestExitTiming] = useState<'auto' | 't1_open' | 't1_close' | 't2_open' | 't2_close' | 't3_close' | 'trailing'>('t3_close');
   const [backtestDays, setBacktestDays] = useState<90 | 180 | 360>(180);
   const [backtestUseRsrs, setBacktestUseRsrs] = useState(true);
   const [backtestLoading, setBacktestLoading] = useState(false);
@@ -204,10 +204,10 @@ export default function Strategy() {
 
   const handleSelectBacktestStrategy = (nextStrategy: 'chan' | 'four_lights' | 'overnight' | 'strong_stocks') => {
     setBacktestStrategy(nextStrategy);
-    if (nextStrategy === 'overnight') {
-      setBacktestExitTiming('t1_open');
-    } else if (nextStrategy === 'strong_stocks') {
-      setBacktestExitTiming('t1_close');
+    if (nextStrategy === 'overnight' || nextStrategy === 'strong_stocks') {
+      setBacktestExitTiming('t2_close');
+    } else if (nextStrategy === 'chan') {
+      setBacktestExitTiming('t3_close');
     } else {
       setBacktestExitTiming('trailing');
     }
@@ -448,8 +448,8 @@ export default function Strategy() {
         >
           <div className="mb-4 flex items-center justify-between">
             <div>
-              <h2 className="text-2xl font-bold">缠论多周期共振</h2>
-              <p className="mt-1 text-sm text-emerald-100">日线+30m 二买/三买/底背驰 · 3至10日</p>
+              <h2 className="text-2xl font-bold">缠论趋势低吸</h2>
+              <p className="mt-1 text-sm text-emerald-100">MA20&gt;MA60 + 不追高二买/三买 · RSRS过滤</p>
             </div>
             <div className="text-right">
               <div className="text-4xl font-bold">{chanData?.count || 0}</div>
@@ -496,7 +496,10 @@ export default function Strategy() {
           }`}
         >
           <div className="flex items-center justify-between mb-4">
-            <h2 className="text-2xl font-bold">强势股策略</h2>
+            <div>
+              <h2 className="text-2xl font-bold">龙头首阴低吸</h2>
+              <p className="mt-1 text-xs text-blue-100">涨停基因回踩均线 · 优选T+2兑现</p>
+            </div>
             {isLoading ? (
               <div className="text-right">
                 <div className="h-10 w-16 bg-blue-400/50 rounded animate-pulse"></div>
@@ -555,8 +558,8 @@ export default function Strategy() {
         >
           <div className="mb-4 flex items-center justify-between">
             <div>
-              <h2 className="text-2xl font-bold">四灯共振 AI策略</h2>
-              <p className="mt-1 text-sm text-purple-100">短线偏超短 · 建议持有1至5个交易日</p>
+              <h2 className="text-2xl font-bold">黄金坑乖离四灯</h2>
+              <p className="mt-1 text-sm text-purple-100">MA60护航超跌低吸 · 建议持有2至7日</p>
             </div>
             <div className="text-right">
               <div className="text-4xl font-bold">{fourLightsData?.count || 0}</div>
@@ -565,7 +568,7 @@ export default function Strategy() {
           </div>
           <div className="rounded-lg bg-white/10 p-3">
             <div className="mb-3 flex flex-wrap gap-2 text-xs">
-              {['趋势灯', '动量灯', '量价灯', '资金灯'].map((label) => (
+              {['底线趋势', '乖离超跌', '缩量企稳', '洗盘/资金'].map((label) => (
                 <span key={label} className="rounded-full bg-white/20 px-2 py-1">{label}</span>
               ))}
             </div>
@@ -605,17 +608,17 @@ export default function Strategy() {
         >
           <div className="mb-4 flex items-center justify-between">
             <div>
-              <h2 className="text-2xl font-bold">尾盘隔夜超短</h2>
-              <p className="mt-1 text-sm text-rose-100">默认次日竞价/开盘卖出</p>
+              <h2 className="text-2xl font-bold">尾盘超跌反转</h2>
+              <p className="mt-1 text-sm text-rose-100">多头急跌低吸(-5.5%~-1.5%) · 1至2日反抽</p>
             </div>
             <div className="text-right">
               <div className="text-4xl font-bold">{overnightData?.count || 0}</div>
-              <div className="text-sm text-rose-100">隔夜候选</div>
+              <div className="text-sm text-rose-100">低吸候选</div>
             </div>
           </div>
           <div className="rounded-lg bg-white/10 p-3">
             <div className="mb-3 flex flex-wrap gap-2 text-xs">
-              {['涨幅带', '涨停记忆', 'MA5', '量能', '流动性'].map((label) => (
+              {['急跌带', '多头/基因', 'MA60支撑', '缩量承接', '流动性'].map((label) => (
                 <span key={label} className="rounded-full bg-white/20 px-2 py-1">{label}</span>
               ))}
             </div>
@@ -985,10 +988,10 @@ export default function Strategy() {
             onChange={(e) => handleSelectBacktestStrategy(e.target.value as 'chan' | 'four_lights' | 'overnight' | 'strong_stocks')}
             className="rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm dark:border-gray-600 dark:bg-gray-700"
           >
-            <option value="chan">缠论二买/三买策略</option>
-            <option value="four_lights">四灯共振策略</option>
-            <option value="overnight">尾盘隔夜超短（买尾盘）</option>
-            <option value="strong_stocks">强势股接力/首阴（近5日涨停基因）</option>
+            <option value="chan">缠论趋势低吸（不追高二买/三买）</option>
+            <option value="four_lights">黄金坑乖离反转（升级四灯）</option>
+            <option value="overnight">尾盘超跌反转（MA20&gt;MA60急跌低吸）</option>
+            <option value="strong_stocks">龙头首阴低吸（近10日涨停基因回踩）</option>
           </select>
           {backtestStrategy === 'chan' && (
             <select
@@ -997,9 +1000,9 @@ export default function Strategy() {
               className="rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm dark:border-gray-600 dark:bg-gray-700"
             >
               <option value="2b_3b">仅 2B+3B (默认推荐)</option>
-              <option value="3b">仅 3B (主升突破)</option>
+              <option value="3b">仅 3B (主升回踩)</option>
               <option value="2b">仅 2B (缩量低吸)</option>
-              <option value="all">全部 (含1B抄底)</option>
+              <option value="all">全部 (含1B/中枢支撑)</option>
             </select>
           )}
           <select
@@ -1008,21 +1011,12 @@ export default function Strategy() {
             className="rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm dark:border-gray-600 dark:bg-gray-700"
             title="选择回测卖出时机"
           >
-            {(backtestStrategy === 'overnight' || backtestStrategy === 'strong_stocks') && (
-              <>
-                <option value="t1_open">第二天开盘价卖出 (T+1 开盘)</option>
-                <option value="t1_close">第二天收盘价卖出 (T+1 收盘)</option>
-                <option value="t2_open">第三天开盘价卖出 (T+2 开盘)</option>
-                <option value="t2_close">第三天收盘价卖出 (T+2 收盘)</option>
-              </>
-            )}
-            <option value="trailing">结构追踪 / 移动止盈持有</option>
-            {backtestStrategy !== 'overnight' && backtestStrategy !== 'strong_stocks' && (
-              <>
-                <option value="t1_open">第二天开盘卖出 (隔夜测试)</option>
-                <option value="t2_close">第三天收盘卖出 (超短测试)</option>
-              </>
-            )}
+            <option value="t2_close">第三天收盘卖出 (T+2 收盘·低吸首选)</option>
+            <option value="t1_open">第二天开盘价卖出 (T+1 开盘)</option>
+            <option value="t1_close">第二天收盘价卖出 (T+1 收盘)</option>
+            <option value="t2_open">第三天开盘价卖出 (T+2 开盘)</option>
+            <option value="t3_close">第四天收盘卖出 (T+3 收盘)</option>
+            <option value="trailing">波段追踪 / 移动止盈持有</option>
           </select>
           <select
             value={backtestDays}
@@ -1399,17 +1393,17 @@ function ChanResults({
 }
 
 const LIGHT_LABELS: Record<keyof FourLightsCandidate['lights'], string> = {
-  trend: '趋势',
-  momentum: '动量',
-  volume: '量价',
-  capital: '资金',
+  trend: '底线趋势',
+  momentum: '乖离超跌',
+  volume: '缩量企稳',
+  capital: '洗盘/资金',
 };
 
 const LIGHT_TITLES: Record<keyof FourLightsCandidate['lights'], string> = {
-  trend: '现价 > MA5 > MA10 > MA20，且 MACD DIF ≥ DEA',
-  momentum: 'RSI 50–75，5日涨幅 0–18%，当日涨幅 -1.5%–6%',
-  volume: '成交额≥3亿元，换手率2%–15%，预计量比1.1–3.5',
-  capital: '5日累计净流入为正且至少3日流入；缺失时按当日净流入占比≥3%降级',
+  trend: '现价 ≥ MA60*0.92 且 MA60 走平或向上，拒绝下降趋势破位股',
+  momentum: '短线回踩乖离 BIAS10 ≤ -3.0% 或 RSI14 ≤ 44，买在分歧超跌带',
+  volume: '成交额≥2亿、下影承接 CLV ≥ 0.35 且缩量未恐慌放量',
+  capital: '近5日资金流净流入支持，或缩量洗盘(量比≤0.90)筹码锁定',
 };
 
 function FourLightsResults({
@@ -1559,11 +1553,11 @@ function FourLightsResults({
 }
 
 const OVERNIGHT_CHECK_LABELS: Record<keyof OvernightCandidate['checks'], string> = {
-  gain_band: '涨幅带',
+  gain_band: '急跌洗盘带',
   liquidity: '流动性',
-  limit_memory: '涨停记忆',
-  above_ma5: '站上MA5',
-  volume_active: '量能',
+  limit_memory: '多头/基因',
+  above_ma5: 'MA60支撑',
+  volume_active: '缩量承接',
 };
 
 function OvernightResults({

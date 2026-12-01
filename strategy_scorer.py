@@ -74,14 +74,17 @@ def score_strong_stock(stock: Dict[str, Any]) -> Dict[str, Any]:
         risks.append('成交额缺失')
 
     if change_percent is not None:
-        if -2 <= change_percent <= 5:
-            score += 10
-        elif 5 < change_percent <= 7:
-            score += 4
-            risks.append('当日涨幅偏高，注意追高')
-        elif change_percent > 7:
+        if -5.5 <= change_percent <= 1.0:
+            score += 14
+            reasons.append('首阴分歧回踩低吸区间（优于追高）')
+        elif 1.0 < change_percent <= 3.5:
+            score += 8
+        elif 3.5 < change_percent <= 7.0:
+            score += 2
+            risks.append('当日涨幅偏高，非首阴低吸位置')
+        elif change_percent > 7.0:
             hard_filter_reasons.append('当日涨幅超过7%')
-        elif change_percent < -7:
+        elif change_percent < -7.0:
             hard_filter_reasons.append('当日跌幅超过7%')
     else:
         risks.append('实时涨跌幅缺失')

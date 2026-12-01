@@ -1041,7 +1041,7 @@ class StockAPI {
     take_profit_pct?: number;
     max_hold_days?: number;
     signal_mode?: '2b_3b' | '3b' | '2b' | 'all';
-    exit_timing?: 'auto' | 't1_open' | 't1_close' | 't2_open' | 't2_close' | 'trailing';
+    exit_timing?: 'auto' | 't1_open' | 't1_close' | 't2_open' | 't2_close' | 't3_close' | 'trailing';
     use_rsrs_filter?: boolean;
   }): Promise<BacktestResult> {
     const data = await this.request<{ success: boolean; data: BacktestResult }>('/api/strategy/backtest', {

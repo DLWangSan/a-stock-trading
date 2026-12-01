@@ -51,11 +51,11 @@ def _preselect_chan(rows: List[Dict[str, Any]], limit: int = 35) -> List[Dict[st
             or (nmc is not None and nmc < 250_000)
         ):
             continue
-        # 优先考虑放量换手适中且处于回踩蓄势或温和起涨带的标的
+        # 优先考虑多头震荡中不追高的低吸/起稳位置（-4.5% ~ +2.5% 最优）
         pre_score = (
             min(amount / 150_000_000, 12.0)
-            + max(0.0, 8.0 - abs(change - 1.5) * 1.4)
-            + max(0.0, 8.0 - abs(turnover - 5.5) * 0.7)
+            + max(0.0, 9.0 - abs(change + 0.5) * 1.4)
+            + max(0.0, 8.0 - abs(turnover - 5.0) * 0.7)
         )
         candidates.append({
             'code': code,
@@ -147,10 +147,11 @@ def _analyze_chan_structure(candidate: Dict[str, Any], now: datetime) -> Dict[st
         checks['chan_structure'] = chan_signal in sig_score_map and checks['no_top_risk']
         score += min(45.0, struct_score)
 
-        # 2) A股股性与量价配合 + RSRS阻力支撑择时（最高 25 分）
+        # 2) A股股性与多头不追高纪律 + RSRS阻力支撑择时（最高 25 分）
         latest = daily.iloc[-1]
         close = candidate['current_price']
         ma20 = _number(latest.get('MA20'))
+        ma60 = _number(daily['close'].rolling(60).mean().iloc[-1]) if len(daily) >= 60 else None
         atr_pct = _number(latest.get('ATR14_PCT'))
         rsrs_latest = compute_rsrs_series(daily, reg_window=18, z_window=120).get('latest') or {}
         rsrs_val = rsrs_latest.get('rsrs_right')
@@ -158,12 +159,23 @@ def _analyze_chan_structure(candidate: Dict[str, Any], now: datetime) -> Dict[st
         projected_volume = (candidate.get('volume') or 0) / _session_progress(now)
         projected_vol_ratio = projected_volume / avg_volume if avg_volume else None
         limit_mem = _has_limit_memory(daily, candidate['code'], lookback=20)
+        day_chg = candidate.get('change_percent') or 0.0
 
         vp_score = 0.0
-        if ma20 and close >= ma20:
-            vp_score += 8.0
+        if ma20 and ma60 and close >= ma20 > ma60:
+            vp_score += 9.0
+            reasons.append('MA20>MA60多头趋势支撑')
+        elif ma20 and close >= ma20:
+            vp_score += 6.0
         else:
             risks.append('现价未站上日线MA20')
+
+        if -4.5 <= day_chg <= 2.0:
+            vp_score += 6.0
+            reasons.append('不追高回踩低吸带')
+        elif day_chg > 4.5:
+            vp_score -= 3.0
+            risks.append('当日涨幅偏大，谨防追高回撤')
 
         if projected_vol_ratio is not None:
             if 0.8 <= projected_vol_ratio <= 2.6:

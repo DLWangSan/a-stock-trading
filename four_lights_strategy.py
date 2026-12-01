@@ -19,6 +19,7 @@ from data_fetchers import (
     is_eastmoney_cooling_down,
 )
 from market_regime import get_market_regime
+from quant_factors import compute_clv, compute_rsrs_series
 from technical_indicators import (
     align_daily_with_realtime,
     calculate_indicators,
@@ -186,16 +187,17 @@ def _preselect(rows: List[Dict[str, Any]], limit: int = 30) -> List[Dict[str, An
             or amount is None
             or amount < 200_000_000
             or change is None
-            or not (-3 <= change <= 7)
+            or not (-6.5 <= change <= 3.0)
             or turnover is None
-            or not (1 <= turnover <= 20)
+            or not (1.0 <= turnover <= 18.0)
             or (circulating_market_cap is not None and circulating_market_cap < 300_000)
         ):
             continue
+        # 优先捕捉前期充分活跃、今日处于回调企稳带的黄金坑低吸候选(-2.5%最甜点)
         pre_score = (
-            min(amount / 100_000_000, 20)
-            + max(0, 8 - abs(change - 2))
-            + max(0, 8 - abs(turnover - 7) * 0.6)
+            min(amount / 120_000_000, 16)
+            + max(0, 10 - abs(change + 2.0) * 1.4)
+            + max(0, 8 - abs(turnover - 5.5) * 0.6)
         )
         candidates.append({
             'code': code,
@@ -230,8 +232,8 @@ def _analyze_candidate(
     risks: List[str] = []
 
     try:
-        daily = get_daily_kline(candidate['code'], count=90)
-        if daily is None or len(daily) < 25:
+        daily = get_daily_kline(candidate['code'], count=120)
+        if daily is None or len(daily) < 65:
             raise ValueError('日K数据不足')
         rt_mock = {
             'current_price': candidate['current_price'],
@@ -240,11 +242,14 @@ def _analyze_candidate(
         }
         daily, historical_daily = align_daily_with_realtime(daily, rt_mock, trade_date_str=now.strftime('%Y-%m-%d'))
         daily = calculate_indicators(daily)
+        daily['MA60'] = daily['close'].rolling(60).mean()
         latest = daily.iloc[-1]
         close = candidate['current_price']
         ma5 = _number(latest.get('MA5'))
         ma10 = _number(latest.get('MA10'))
         ma20 = _number(latest.get('MA20'))
+        ma60 = _number(latest.get('MA60'))
+        ma60_prev5 = _number(daily['MA60'].iloc[-6]) if len(daily) >= 6 else ma60
         rsi = _number(latest.get('RSI14'))
         dif = _number(latest.get('MACD_DIF'))
         dea = _number(latest.get('MACD_DEA'))
@@ -254,29 +259,34 @@ def _analyze_candidate(
             if len(closes) >= 6 and float(closes.iloc[-6]) > 0
             else None
         )
+        bias10 = ((close / ma10 - 1.0) * 100.0) if (ma10 and ma10 > 0) else None
+        clv = compute_clv(_number(latest.get('high')), _number(latest.get('low')), close)
+        rsrs_val = (compute_rsrs_series(daily, reg_window=18, z_window=120).get('latest') or {}).get('rsrs_right')
         avg_volume = compute_historical_avg_volume(historical_daily, window=20)
         projected_volume = (candidate.get('volume') or 0) / _session_progress(now)
         projected_volume_ratio = projected_volume / avg_volume if avg_volume else None
 
+        # 黄金坑均线乖离反转四灯：MA60支撑不破 + 短线超跌乖离 + 下影企稳 + 缩量洗盘/资金支撑
         lights['trend'] = bool(
-            ma5 and ma10 and ma20 and close > ma5 > ma10 > ma20
-            and dif is not None and dea is not None and dif >= dea
+            ma60 and ma60_prev5 and close >= ma60 * 0.92 and ma60 >= ma60_prev5 * 0.995
         )
         lights['momentum'] = bool(
-            rsi is not None and 50 <= rsi <= 75
-            and return_5d is not None and 0 < return_5d <= 18
-            and -1.5 <= candidate['change_percent'] <= 6
+            (bias10 is not None and bias10 <= -3.0)
+            or (rsi is not None and rsi <= 44.0)
         )
         lights['volume'] = bool(
-            candidate['amount'] >= 300_000_000
-            and 2 <= candidate['turnover_rate'] <= 15
-            and projected_volume_ratio is not None
-            and 1.1 <= projected_volume_ratio <= 3.5
+            candidate['amount'] >= 200_000_000
+            and (clv is None or clv >= 0.35)
+            and (projected_volume_ratio is None or projected_volume_ratio <= 1.25)
         )
         details.update({
             'ma5': round(ma5, 3) if ma5 is not None else None,
             'ma10': round(ma10, 3) if ma10 is not None else None,
             'ma20': round(ma20, 3) if ma20 is not None else None,
+            'ma60': round(ma60, 3) if ma60 is not None else None,
+            'bias10': round(bias10, 2) if bias10 is not None else None,
+            'clv': clv,
+            'rsrs_right': rsrs_val,
             'macd_dif': round(dif, 4) if dif is not None else None,
             'macd_dea': round(dea, 4) if dea is not None else None,
             'rsi14': round(rsi, 2) if rsi is not None else None,
@@ -302,16 +312,21 @@ def _analyze_candidate(
         positive_days = sum(1 for value in values if value > 0)
         today_inflow = _number(flow_data['today'].get('main_net_inflow'))
         today_ratio = _number(flow_data['today'].get('main_net_ratio'))
+        shrinking_washout = bool(
+            details.get('projected_volume_ratio') is not None
+            and details['projected_volume_ratio'] <= 0.90
+        )
         if flow_data['source'] in {'history_5d', 'tushare_5d', 'local_history'}:
-            lights['capital'] = bool(cumulative is not None and cumulative > 0 and positive_days >= 3)
+            lights['capital'] = bool((cumulative is not None and cumulative > 0 and positive_days >= 2) or shrinking_washout)
         elif flow_data['source'] == 'today_fallback':
             lights['capital'] = bool(
-                today_inflow is not None and today_inflow > 0
-                and today_ratio is not None and today_ratio >= 3
+                (today_inflow is not None and today_inflow > 0)
+                or shrinking_washout
             )
-            risks.append('5日资金暂缺，资金灯使用当日主力净流入降级判断')
+            risks.append('5日资金暂缺，资金灯结合缩量洗盘与当日净流入评估')
         else:
-            risks.append('主力资金接口暂时不可用')
+            lights['capital'] = shrinking_washout
+            risks.append('主力资金接口暂缺，已结合缩量程度评估')
         details['main_net_inflow_5d_wan'] = round(cumulative, 2) if cumulative is not None else None
         details['main_inflow_positive_days'] = positive_days
         details['main_net_inflow_today_wan'] = (
@@ -343,10 +358,10 @@ def _analyze_candidate(
         risks.append(f'资金数据不足: {str(exc)[:60]}')
 
     light_labels = {
-        'trend': '趋势灯',
-        'momentum': '动量灯',
-        'volume': '量价灯',
-        'capital': '资金灯',
+        'trend': '底线趋势灯',
+        'momentum': '乖离超跌灯',
+        'volume': '缩量企稳灯',
+        'capital': '资金/洗盘灯',
     }
     for key, enabled in lights.items():
         if enabled:
@@ -357,8 +372,8 @@ def _analyze_candidate(
     light_count = sum(1 for enabled in lights.values() if enabled)
     score = light_count * 20
     score += min(candidate['amount'] / 500_000_000, 1) * 5
-    score += max(0, 5 - abs(candidate['change_percent'] - 2))
-    score += max(0, 5 - abs(candidate['turnover_rate'] - 7) * 0.5)
+    score += max(0, 8 - abs(candidate['change_percent'] + 2.0) * 1.2)
+    score += max(0, 7 - abs(candidate['turnover_rate'] - 5.5) * 0.5)
     score = round(min(100, score), 1)
 
     return {
@@ -423,9 +438,9 @@ def scan_four_lights(
 
     return {
         'strategy': 'four_lights',
-        'description': '全市场高流动性股票中筛选趋势、动量、量价、资金四灯共振',
+        'description': '黄金坑均线乖离低吸（升级版四灯）：长期MA60稳健下捕捉BIAS10超跌缩量洗盘买点',
         'strategy_style': 'short_ultra',
-        'holding_horizon': '1至5个交易日',
+        'holding_horizon': '2至7个交易日',
         'session': resolved_session,
         'scan_time': now.isoformat(),
         'universe_count': len(snapshot),

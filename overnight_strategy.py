@@ -54,6 +54,7 @@ def _has_limit_memory(daily, code: str, lookback: int = 5) -> Dict[str, Any]:
 
 
 def _preselect_overnight(rows: List[Dict[str, Any]], limit: int = 40) -> List[Dict[str, Any]]:
+    """初选强流动性、处于急跌洗盘区间(-5.8%~-1.2%)的主板/活跃反转候选。"""
     candidates = []
     for row in rows:
         code = str(row.get('code') or '').zfill(6)
@@ -73,18 +74,18 @@ def _preselect_overnight(rows: List[Dict[str, Any]], limit: int = 40) -> List[Di
             or amount is None
             or amount < 250_000_000
             or change is None
-            or not (2.5 <= change <= 6.0)
+            or not (-5.8 <= change <= -1.2)
             or turnover is None
-            or not (3.5 <= turnover <= 12.0)
+            or not (1.5 <= turnover <= 12.0)
             or circulating_market_cap is None
-            or not (500_000 <= circulating_market_cap <= 3_500_000)
+            or not (500_000 <= circulating_market_cap <= 5_000_000)
         ):
             continue
         pre_score = (
-            max(0, 10 - abs(change - 4) * 2)
-            + max(0, 8 - abs(turnover - 7) * 0.8)
+            max(0, 12 - abs(change + 2.8) * 2.0)
+            + max(0, 8 - abs(turnover - 5.0) * 0.7)
             + min(amount / 200_000_000, 8)
-            + max(0, 5 - abs(circulating_market_cap / 10000 - 120) / 40)
+            + max(0, 5 - abs(circulating_market_cap / 10000 - 150) / 50)
         )
         candidates.append({
             'code': code,
@@ -102,6 +103,7 @@ def _preselect_overnight(rows: List[Dict[str, Any]], limit: int = 40) -> List[Di
 
 
 def _analyze_overnight(candidate: Dict[str, Any], now: datetime) -> Dict[str, Any]:
+    """强趋势尾盘急跌低吸（反转隔夜/T+2）：MA20>MA60多头保护 + 急跌洗盘(-5.5%~-1.5%) + 站上MA60。"""
     reasons: List[str] = []
     risks: List[str] = []
     details: Dict[str, Any] = {}
@@ -114,8 +116,8 @@ def _analyze_overnight(candidate: Dict[str, Any], now: datetime) -> Dict[str, An
     }
 
     try:
-        daily = get_daily_kline(candidate['code'], count=60)
-        if daily is None or len(daily) < 20:
+        daily = get_daily_kline(candidate['code'], count=120)
+        if daily is None or len(daily) < 62:
             raise ValueError('日K数据不足')
         rt_mock = {
             'current_price': candidate['current_price'],
@@ -124,8 +126,11 @@ def _analyze_overnight(candidate: Dict[str, Any], now: datetime) -> Dict[str, An
         }
         daily, historical_daily = align_daily_with_realtime(daily, rt_mock, trade_date_str=now.strftime('%Y-%m-%d'))
         daily = calculate_indicators(daily)
+        daily['MA60'] = daily['close'].rolling(60).mean()
         latest = daily.iloc[-1]
         ma5 = _number(latest.get('MA5'))
+        ma20 = _number(latest.get('MA20'))
+        ma60 = _number(latest.get('MA60'))
         close = candidate['current_price']
         day_high = _number(latest.get('high')) or close
         day_low = _number(latest.get('low')) or close
@@ -134,22 +139,24 @@ def _analyze_overnight(candidate: Dict[str, Any], now: datetime) -> Dict[str, An
         avg_volume = compute_historical_avg_volume(historical_daily, window=20)
         projected_volume = (candidate.get('volume') or 0) / _session_progress(now)
         projected_volume_ratio = projected_volume / avg_volume if avg_volume else None
-        memory = _has_limit_memory(daily, candidate['code'], lookback=5)
+        memory = _has_limit_memory(daily, candidate['code'], lookback=10)
 
-        checks['gain_band'] = 2.5 <= candidate['change_percent'] <= 6.0
+        checks['gain_band'] = -5.5 <= candidate['change_percent'] <= -1.5
         checks['liquidity'] = (
             candidate['amount'] >= 250_000_000
-            and 3.5 <= candidate['turnover_rate'] <= 12.0
+            and 1.5 <= candidate['turnover_rate'] <= 12.0
         )
-        checks['limit_memory'] = bool(memory['has_memory'])
-        checks['above_ma5'] = bool(ma5 and ma5 <= close <= ma5 * 1.08)
+        checks['limit_memory'] = bool(memory['has_memory'] or (ma20 and ma60 and ma20 > ma60))
+        checks['above_ma5'] = bool(ma60 and close >= ma60)
         checks['volume_active'] = bool(
-            projected_volume_ratio is not None and projected_volume_ratio >= 1.0
+            (clv is None or clv >= 0.35)
+            and (projected_volume_ratio is None or projected_volume_ratio <= 1.30)
         )
-        checks['tail_strength'] = bool(clv is None or clv >= 0.58)
 
         details.update({
             'ma5': round(ma5, 3) if ma5 is not None else None,
+            'ma20': round(ma20, 3) if ma20 is not None else None,
+            'ma60': round(ma60, 3) if ma60 is not None else None,
             'clv': clv,
             'rsrs_right': rsrs_latest.get('rsrs_right'),
             'projected_volume_ratio': (
@@ -161,42 +168,38 @@ def _analyze_overnight(candidate: Dict[str, Any], now: datetime) -> Dict[str, An
         })
 
         if checks['gain_band']:
-            reasons.append('当日涨幅落在隔夜优选区间')
+            reasons.append('当日急跌洗盘落在尾盘超跌低吸区间(-5.5%~-1.5%)')
         else:
-            risks.append('涨幅不在2.5%-6%优选带')
+            risks.append('跌幅不在-5.5%~-1.5%超跌洗盘带')
         if checks['liquidity']:
-            reasons.append('成交额与换手具备隔夜承接')
+            reasons.append('成交额与换手具备良好反抽承接')
         else:
-            risks.append('流动性或换手偏离超短偏好')
-        if checks['limit_memory']:
-            ago = memory['last_limit_ago']
-            reasons.append(f'近5日有涨停记忆（约{ago}日前）' if ago else '近5日有涨停记忆')
+            risks.append('流动性偏弱或换手异常')
+        if memory['has_memory']:
+            reasons.append('近10日具备涨停股性记忆')
+        elif ma20 and ma60 and ma20 > ma60:
+            reasons.append('MA20>MA60中期上升趋势护航')
         else:
-            risks.append('近5日无涨停记忆')
+            risks.append('非多头上升趋势且无涨停记忆')
         if checks['above_ma5']:
-            reasons.append('站上MA5且未过度透支')
+            reasons.append('守住60日生命线(MA60)未破位')
         else:
-            risks.append('偏离MA5过远或跌破MA5')
+            risks.append('已跌破60日生命线')
         if checks['volume_active']:
-            reasons.append('量能活跃')
+            reasons.append('尾盘承接稳健未恐慌放量杀跌')
         else:
-            risks.append('量能偏弱')
-        if clv is not None:
-            if clv >= 0.65:
-                reasons.append(f'尾盘承接强势(CLV={clv:.2f})')
-            elif clv < 0.45:
-                risks.append(f'留有长上影线(CLV={clv:.2f})，谨防次日低开')
+            risks.append('放量光脚杀跌，谨防继续惯性下探')
     except Exception as exc:
         risks.append(f'技术数据不足: {str(exc)[:60]}')
 
     pass_count = sum(1 for enabled in checks.values() if enabled)
     score = pass_count * 16
-    score += max(0, 8 - abs(candidate['change_percent'] - 4) * 2)
-    score += max(0, 6 - abs(candidate['turnover_rate'] - 7) * 0.7)
+    score += max(0, 8 - abs(candidate['change_percent'] + 2.8) * 1.8)
+    score += max(0, 6 - abs(candidate['turnover_rate'] - 5.0) * 0.6)
     score += min(candidate['amount'] / 400_000_000, 1) * 6
     score = round(min(100, score), 1)
 
-    actionable = pass_count >= 4 and checks.get('limit_memory') and checks.get('gain_band')
+    actionable = pass_count >= 4 and checks.get('above_ma5') and checks.get('gain_band')
     return {
         **{key: value for key, value in candidate.items() if not key.startswith('_')},
         'checks': checks,
@@ -207,13 +210,13 @@ def _analyze_overnight(candidate: Dict[str, Any], now: datetime) -> Dict[str, An
         'risk_flags': risks[:4],
         'actionable': actionable,
         'recommended': actionable,
-        'sell_plan': '次日集合竞价或开盘优先卖出；高开冲高乏力立即减仓，低开弱势直接止损',
-        'holding_horizon': '隔夜至次日早盘',
+        'sell_plan': '尾盘14:35后低吸，次日反抽或持有至T+2收盘高抛兑现，跌破MA60严格止损',
+        'holding_horizon': '尾盘低吸 · 持有1至2个交易日',
     }
 
 
 def scan_overnight(top_n: int = 5) -> dict:
-    """扫描适合尾盘买入、次日卖出的隔夜候选。"""
+    """扫描适合尾盘超跌低吸、T+1/T+2反抽高抛的高胜率候选。"""
     now = datetime.now()
     snapshot = fetch_liquid_a_share_snapshot(pages=4)
     preselected = _preselect_overnight(snapshot, limit=40)
@@ -237,20 +240,20 @@ def scan_overnight(top_n: int = 5) -> dict:
         for item in candidates:
             item['actionable'] = False
             item['recommended'] = False
-            item['risk_flags'] = (['市场处于退潮期，隔夜接力易核按钮，建议观望'] + item.get('risk_flags', []))[:4]
+            item['risk_flags'] = (['市场处于退潮防御期，仅可极轻仓挂深跌支撑试错'] + item.get('risk_flags', []))[:4]
 
     return {
         'strategy': 'overnight',
-        'description': '尾盘筛选隔夜强势票，默认次日竞价/开盘卖出',
+        'description': '强趋势尾盘急跌低吸（反转策略）：MA20>MA60护航下捕捉-5.5%~-1.5%洗盘，持有1至2天反抽兑现',
         'strategy_style': 'overnight_ultra',
-        'holding_horizon': '隔夜至次日早盘',
+        'holding_horizon': '尾盘低吸 · 1至2个交易日',
         'session': 'afternoon',
         'scan_time': now.isoformat(),
         'afternoon_ready': afternoon_ready,
         'timing_note': (
-            '当前已进入尾盘观察窗口，更适合执行隔夜计划'
+            '当前已进入尾盘确认窗口，可执行低吸计划'
             if afternoon_ready
-            else '当前偏早，结果可作观察；真正执行建议14:20后复核'
+            else '盘中观察中，尾盘14:25后确认收稳再低吸更优'
         ),
         'universe_count': len(snapshot),
         'preselected_count': len(preselected),
@@ -259,10 +262,10 @@ def scan_overnight(top_n: int = 5) -> dict:
         'market_regime': regime,
         'stocks': candidates,
         'rules': {
-            'gain_band': '当日涨幅 2.5%–6%',
-            'liquidity': '成交额≥2.5亿，换手 3.5%–12%，流通市值约50–350亿',
-            'limit_memory': '近5个交易日出现过涨停记忆',
-            'structure': '现价≥MA5，预计量比≥1.0',
-            'exit': '次日竞价或开盘优先卖出',
+            'gain_band': '当日急跌洗盘 -5.5% 至 -1.5%（绝不追高）',
+            'liquidity': '成交额≥2.5亿，换手 1.5%–12%，流动性充沛',
+            'limit_memory': 'MA20>MA60多头格局或近10日涨停基因',
+            'structure': '守住MA60生命线，未恐慌放量砸盘',
+            'exit': '次日早盘反抽减半或持有至T+2收盘兑现',
         },
     }
