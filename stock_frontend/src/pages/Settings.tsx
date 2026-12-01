@@ -1,8 +1,9 @@
 import { useState, useEffect } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { stockAPI } from '../services/api';
 import type { Agent } from '../services/api';
 import { resolveDefaultApiBaseUrl, useConfigStore } from '../store/configStore';
+import { useAuthStore } from '../store/authStore';
 
 const AI_PROVIDERS = [
   { value: 'openai', label: 'OpenAI' },
@@ -15,10 +16,11 @@ const AI_PROVIDERS = [
 
 export default function Settings() {
   const store = useConfigStore();
+  const initialProvider = store.getDefaultAiProvider() || 'deepseek';
   const [apiBaseURL, setApiBaseURL] = useState(() => store.apiBaseURL || resolveDefaultApiBaseUrl());
-  const [selectedProvider, setSelectedProvider] = useState(() => store.defaultAiProvider || 'deepseek');
-  const [apiKey, setApiKey] = useState(() => store.getProviderApiKey(store.defaultAiProvider || 'deepseek'));
-  const [selectedModel, setSelectedModel] = useState(() => store.getProviderModel(store.defaultAiProvider || 'deepseek'));
+  const [selectedProvider, setSelectedProvider] = useState(initialProvider);
+  const [apiKey, setApiKey] = useState(() => store.getProviderApiKey(initialProvider));
+  const [selectedModel, setSelectedModel] = useState(() => store.getProviderModel(initialProvider));
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState('');
   const [testing, setTesting] = useState(false);
@@ -245,6 +247,9 @@ export default function Settings() {
       {/* Agent配置 */}
       <AgentConfigSection />
 
+      {/* 账户与安全 */}
+      <AccountSecuritySection />
+
       {/* 保存按钮 */}
       <div className="flex justify-end">
         <button
@@ -259,12 +264,126 @@ export default function Settings() {
       {message && (
         <div
           className={`p-4 rounded-lg ${
-            message.includes('成功')
+            message.includes('成功') || message.includes('已保存') || message.includes('已清空')
               ? 'bg-green-100 text-green-800 dark:bg-green-900 dark:text-green-200'
               : 'bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200'
           }`}
         >
           {message}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// 账户与安全组件
+function AccountSecuritySection() {
+  const queryClient = useQueryClient();
+  const { user, expiresAt, setAuth, clearAuth } = useAuthStore();
+  const [oldPassword, setOldPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [pwdMessage, setPwdMessage] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const handleChangePassword = async () => {
+    setPwdMessage(null);
+    if (!oldPassword || !newPassword) {
+      setPwdMessage({ ok: false, text: '请输入当前密码和新密码' });
+      return;
+    }
+    if (newPassword.length < 6) {
+      setPwdMessage({ ok: false, text: '新密码长度至少 6 位' });
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setPwdMessage({ ok: false, text: '两次输入的新密码不一致' });
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const data = await stockAPI.changePassword(oldPassword, newPassword);
+      setAuth({ token: data.token, user: data.user, expires_at: data.expires_at });
+      setOldPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+      setPwdMessage({ ok: true, text: '密码修改成功，会话有效期已刷新为 90 天' });
+    } catch (err) {
+      setPwdMessage({ ok: false, text: (err as Error).message });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleLogout = () => {
+    clearAuth();
+    queryClient.clear();
+  };
+
+  return (
+    <div className="bg-white dark:bg-gray-800 rounded-lg shadow p-6">
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+        <div>
+          <h2 className="text-xl font-semibold text-gray-900 dark:text-white">账户与长效会话</h2>
+          <p className="text-sm text-gray-500 dark:text-gray-400 mt-1">
+            当前登录：<span className="font-medium text-gray-900 dark:text-white">{user?.display_name || user?.username}</span>
+            <span className="ml-1 text-xs">(@{user?.username})</span>
+            {' · '}90天长效会话有效
+            {expiresAt ? `（有效期至 ${new Date(expiresAt).toLocaleDateString()}）` : ''}
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={handleLogout}
+          className="px-4 py-1.5 text-sm rounded-lg border border-red-300 text-red-600 hover:bg-red-50 dark:border-red-800 dark:text-red-400"
+        >
+          退出登录
+        </button>
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+        <input
+          type="password"
+          value={oldPassword}
+          onChange={(e) => setOldPassword(e.target.value)}
+          placeholder="当前密码"
+          className="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg dark:bg-gray-700 dark:text-white text-sm"
+        />
+        <input
+          type="password"
+          value={newPassword}
+          onChange={(e) => setNewPassword(e.target.value)}
+          placeholder="新密码（至少6位）"
+          className="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg dark:bg-gray-700 dark:text-white text-sm"
+        />
+        <div className="flex gap-2">
+          <input
+            type="password"
+            value={confirmPassword}
+            onChange={(e) => setConfirmPassword(e.target.value)}
+            placeholder="确认新密码"
+            className="flex-1 px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg dark:bg-gray-700 dark:text-white text-sm"
+          />
+          <button
+            type="button"
+            onClick={handleChangePassword}
+            disabled={submitting}
+            className="px-4 py-2 bg-gray-800 text-white rounded-lg hover:bg-gray-900 disabled:opacity-50 text-sm whitespace-nowrap dark:bg-blue-600 dark:hover:bg-blue-700"
+          >
+            {submitting ? '提交中...' : '修改密码'}
+          </button>
+        </div>
+      </div>
+
+      {pwdMessage && (
+        <div
+          className={`mt-3 p-3 rounded-lg text-sm ${
+            pwdMessage.ok
+              ? 'bg-green-100 text-green-800 dark:bg-green-900 dark:text-green-200'
+              : 'bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200'
+          }`}
+        >
+          {pwdMessage.text}
         </div>
       )}
     </div>

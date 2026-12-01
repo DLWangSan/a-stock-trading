@@ -153,14 +153,14 @@ def get_market_regime(force_refresh: bool = False) -> Dict[str, Any]:
     allow_aggressive_relay = True
 
     if (
-        (limit_down_count is not None and limit_down_count >= 18)
-        or (avg_index_change <= -1.0 and breadth_ratio is not None and breadth_ratio < 0.65)
-        or (broken_rate_pct is not None and broken_rate_pct >= 40 and avg_index_change < -0.3)
+        (limit_down_count is not None and limit_down_count >= 25)
+        or (avg_index_change <= -1.6 and breadth_ratio is not None and breadth_ratio < 0.50)
+        or (broken_rate_pct is not None and broken_rate_pct >= 48 and avg_index_change < -0.6)
     ):
         regime_code = 'ebb_tide'
         regime_label = '退潮防御'
-        advice = '市场处于亏钱效应扩散或退潮阶段，严禁高位接力，降仓控回撤，空仓观望为上。'
-        suggested_max_position_pct = 25
+        advice = '市场处于亏钱效应扩散或退潮防御阶段：严控单票仓位、禁止高位接力，可挂关键支撑位低吸或持仓借反抽做T降本。'
+        suggested_max_position_pct = 30
         allow_aggressive_relay = False
     elif (
         (limit_up_count is not None and limit_up_count <= 25)
@@ -168,8 +168,8 @@ def get_market_regime(force_refresh: bool = False) -> Dict[str, Any]:
     ):
         regime_code = 'ice_point'
         regime_label = '冰点待修'
-        advice = '市场情绪进入冰点，仅可极轻仓关注先手核心的底背驰/一买试错，切忌重仓追涨。'
-        suggested_max_position_pct = 35
+        advice = '市场情绪进入冰点：可轻仓围绕先手核心标的做底背驰/一买低吸试错，持仓优先反抽做T降本，切忌盲目追涨。'
+        suggested_max_position_pct = 40
         allow_aggressive_relay = False
     elif (
         (limit_up_count is not None and limit_up_count >= 65)

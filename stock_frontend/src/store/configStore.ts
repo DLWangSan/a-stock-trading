@@ -1,8 +1,9 @@
 /**
- * 配置状态管理（仅保存在浏览器 localStorage，不向服务器持久化 API Key）
+ * 配置状态管理（仅保存在浏览器 localStorage，按登录用户名隔离，绝不上传服务器数据库）
  */
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
+import { useAuthStore } from './authStore';
 
 export function resolveDefaultApiBaseUrl(): string {
   const envUrl = import.meta.env.VITE_API_BASE_URL;
@@ -13,88 +14,112 @@ export function resolveDefaultApiBaseUrl(): string {
   return 'http://127.0.0.1:5010';
 }
 
+interface UserAIConfig {
+  defaultAiProvider: string;
+  providerKeys: Record<string, string>;
+  providerModels: Record<string, string>;
+}
+
+function emptyUserAIConfig(): UserAIConfig {
+  return {
+    defaultAiProvider: 'deepseek',
+    providerKeys: {},
+    providerModels: {},
+  };
+}
+
+function getActiveUserKey(): string {
+  return useAuthStore.getState().user?.username || '_guest';
+}
+
 interface ConfigState {
   apiBaseURL: string;
-  openaiApiKey: string;
-  deepseekApiKey: string;
-  qwenApiKey: string;
-  geminiApiKey: string;
-  siliconflowApiKey: string;
-  grokApiKey: string;
-  defaultAiProvider: string;
-  providerModels: Record<string, string>;
+  userConfigs: Record<string, UserAIConfig>;
   setApiBaseURL: (url: string) => void;
+  getDefaultAiProvider: () => string;
+  setDefaultAiProvider: (provider: string) => void;
   setProviderApiKey: (provider: string, key: string) => void;
   getProviderApiKey: (provider: string) => string;
   setProviderModel: (provider: string, model: string) => void;
   getProviderModel: (provider: string) => string;
-  setOpenaiApiKey: (key: string) => void;
-  setDeepseekApiKey: (key: string) => void;
-  setQwenApiKey: (key: string) => void;
-  setGeminiApiKey: (key: string) => void;
-  setSiliconflowApiKey: (key: string) => void;
-  setGrokApiKey: (key: string) => void;
-  setDefaultAiProvider: (provider: string) => void;
   clearLocalKeys: () => void;
 }
-
-const KEY_FIELD_MAP: Record<string, keyof Pick<ConfigState, 'openaiApiKey' | 'deepseekApiKey' | 'qwenApiKey' | 'geminiApiKey' | 'siliconflowApiKey' | 'grokApiKey'>> = {
-  openai: 'openaiApiKey',
-  deepseek: 'deepseekApiKey',
-  qwen: 'qwenApiKey',
-  gemini: 'geminiApiKey',
-  siliconflow: 'siliconflowApiKey',
-  grok: 'grokApiKey',
-};
 
 export const useConfigStore = create<ConfigState>()(
   persist(
     (set, get) => ({
       apiBaseURL: resolveDefaultApiBaseUrl(),
-      openaiApiKey: '',
-      deepseekApiKey: '',
-      qwenApiKey: '',
-      geminiApiKey: '',
-      siliconflowApiKey: '',
-      grokApiKey: '',
-      defaultAiProvider: 'deepseek',
-      providerModels: {},
+      userConfigs: {},
       setApiBaseURL: (url) => set({ apiBaseURL: url }),
+      getDefaultAiProvider: () => {
+        const uk = getActiveUserKey();
+        return get().userConfigs[uk]?.defaultAiProvider || 'deepseek';
+      },
+      setDefaultAiProvider: (provider) => {
+        const uk = getActiveUserKey();
+        set((state) => {
+          const prev = state.userConfigs[uk] || emptyUserAIConfig();
+          return {
+            userConfigs: {
+              ...state.userConfigs,
+              [uk]: { ...prev, defaultAiProvider: provider },
+            },
+          };
+        });
+      },
       setProviderApiKey: (provider, key) => {
-        const field = KEY_FIELD_MAP[provider];
-        if (field) {
-          set({ [field]: key } as Partial<ConfigState>);
-        }
+        const uk = getActiveUserKey();
+        set((state) => {
+          const prev = state.userConfigs[uk] || emptyUserAIConfig();
+          return {
+            userConfigs: {
+              ...state.userConfigs,
+              [uk]: {
+                ...prev,
+                providerKeys: { ...prev.providerKeys, [provider]: key },
+              },
+            },
+          };
+        });
       },
       getProviderApiKey: (provider) => {
-        const field = KEY_FIELD_MAP[provider];
-        return field ? (get()[field] || '') : '';
+        const uk = getActiveUserKey();
+        return get().userConfigs[uk]?.providerKeys?.[provider] || '';
       },
-      setProviderModel: (provider, model) =>
-        set((state) => ({
-          providerModels: { ...state.providerModels, [provider]: model },
-        })),
-      getProviderModel: (provider) => get().providerModels?.[provider] || '',
-      setOpenaiApiKey: (key) => set({ openaiApiKey: key }),
-      setDeepseekApiKey: (key) => set({ deepseekApiKey: key }),
-      setQwenApiKey: (key) => set({ qwenApiKey: key }),
-      setGeminiApiKey: (key) => set({ geminiApiKey: key }),
-      setSiliconflowApiKey: (key) => set({ siliconflowApiKey: key }),
-      setGrokApiKey: (key) => set({ grokApiKey: key }),
-      setDefaultAiProvider: (provider) => set({ defaultAiProvider: provider }),
-      clearLocalKeys: () =>
-        set({
-          openaiApiKey: '',
-          deepseekApiKey: '',
-          qwenApiKey: '',
-          geminiApiKey: '',
-          siliconflowApiKey: '',
-          grokApiKey: '',
-        }),
+      setProviderModel: (provider, model) => {
+        const uk = getActiveUserKey();
+        set((state) => {
+          const prev = state.userConfigs[uk] || emptyUserAIConfig();
+          return {
+            userConfigs: {
+              ...state.userConfigs,
+              [uk]: {
+                ...prev,
+                providerModels: { ...prev.providerModels, [provider]: model },
+              },
+            },
+          };
+        });
+      },
+      getProviderModel: (provider) => {
+        const uk = getActiveUserKey();
+        return get().userConfigs[uk]?.providerModels?.[provider] || '';
+      },
+      clearLocalKeys: () => {
+        const uk = getActiveUserKey();
+        set((state) => {
+          const prev = state.userConfigs[uk] || emptyUserAIConfig();
+          return {
+            userConfigs: {
+              ...state.userConfigs,
+              [uk]: { ...prev, providerKeys: {} },
+            },
+          };
+        });
+      },
     }),
     {
-      name: 'stock-config',
+      name: 'stock-config-v2',
     }
   )
 );
-

@@ -2,6 +2,7 @@
  * API服务 - 与后端通信
  */
 import { resolveDefaultApiBaseUrl, useConfigStore } from '../store/configStore';
+import { useAuthStore, type AuthUser } from '../store/authStore';
 
 const API_BASE_URL = resolveDefaultApiBaseUrl();
 
@@ -11,7 +12,7 @@ function getLocalAIOverrides(): {
   override_model?: string;
 } {
   const state = useConfigStore.getState();
-  const provider = state.defaultAiProvider;
+  const provider = state.getDefaultAiProvider();
   const apiKey = state.getProviderApiKey(provider);
   const model = state.getProviderModel(provider);
   const payload: {
@@ -524,6 +525,44 @@ export interface DebateResult {
   debate_rounds: number;
 }
 
+export interface TradingPlan {
+  code: string;
+  current_price: number;
+  atr14: number;
+  chan_daily_signal: string;
+  chan_30m_signal: string;
+  regime_code: string;
+  regime_label: string;
+  is_holding: boolean;
+  holding_quantity: number;
+  available_quantity: number;
+  avg_cost?: number | null;
+  pnl_pct?: number | null;
+  action_code: string;
+  action_label: string;
+  pullback_buy_low: number;
+  pullback_buy_high: number;
+  breakout_trigger: number;
+  stop_loss: number;
+  take_profit_1: number;
+  take_profit_2: number;
+  risk_reward_ratio: number;
+  suggested_position_pct: number;
+  suggested_lots: number;
+  suggested_amount: number;
+  is_simulated_capital?: boolean;
+  base_capital_ref?: number;
+  t_trade_buy?: number | null;
+  t_trade_sell?: number | null;
+  t_lots?: number;
+  support_anchor?: string;
+  resist_anchor?: string;
+  trigger_condition: string;
+  invalidation_condition: string;
+  reason?: string;
+  source?: 'quant_baseline' | 'ai_calibrated' | string;
+}
+
 export interface DebateJobStatus {
   job_id: string;
   code: string;
@@ -535,6 +574,7 @@ export interface DebateJobStatus {
     mode?: string;
     codes?: string[];
     decision_agent_id?: number;
+    trading_plan?: TradingPlan;
   };
   status: 'queued' | 'running' | 'completed' | 'failed' | 'canceled';
   progress: number;
@@ -569,10 +609,16 @@ class StockAPI {
   }
 
   private async request<T>(endpoint: string, options?: RequestInit): Promise<T> {
+    const token = useAuthStore.getState().token;
+    const authHeaders: Record<string, string> = token
+      ? { Authorization: `Bearer ${token}` }
+      : {};
+
     const response = await fetch(`${this.baseURL}${endpoint}`, {
       ...options,
       headers: {
         'Content-Type': 'application/json',
+        ...authHeaders,
         ...options?.headers,
       },
     });
@@ -584,6 +630,14 @@ class StockAPI {
         message = body?.error?.message || body?.error || body?.message || message;
       } catch {
         // 非 JSON 错误响应保留 HTTP 状态文本
+      }
+      if (
+        response.status === 401 &&
+        !endpoint.startsWith('/api/auth/login') &&
+        !endpoint.startsWith('/api/auth/register') &&
+        !endpoint.startsWith('/api/auth/change-password')
+      ) {
+        useAuthStore.getState().clearAuth();
       }
       throw new Error(`API Error: ${message}`);
     }
@@ -1081,6 +1135,84 @@ class StockAPI {
       body: JSON.stringify({ provider, api_key: apiKey, model }),
     });
     return data;
+  }
+
+  // 用户认证与长效会话 API
+  async getAuthStatus(): Promise<{ has_users: boolean; has_legacy_data: boolean; session_days: number }> {
+    const response = await this.request<{
+      success: boolean;
+      data: { has_users: boolean; has_legacy_data: boolean; session_days: number };
+    }>('/api/auth/status');
+    return response.data;
+  }
+
+  async register(
+    username: string,
+    password: string,
+    displayName?: string,
+    claimLegacy = false
+  ): Promise<{ user: AuthUser; token: string; expires_in: number; expires_at: string; expires_in_days: number }> {
+    const response = await this.request<{
+      success: boolean;
+      data: { user: AuthUser; token: string; expires_in: number; expires_at: string; expires_in_days: number };
+    }>('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({
+        username,
+        password,
+        display_name: displayName || username,
+        claim_legacy: claimLegacy,
+      }),
+    });
+    return response.data;
+  }
+
+  async login(
+    username: string,
+    password: string
+  ): Promise<{ user: AuthUser; token: string; expires_in: number; expires_at: string; expires_in_days: number }> {
+    const response = await this.request<{
+      success: boolean;
+      data: { user: AuthUser; token: string; expires_in: number; expires_at: string; expires_in_days: number };
+    }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    });
+    return response.data;
+  }
+
+  async getMe(): Promise<{
+    user: AuthUser;
+    expires_in_days: number;
+    token?: string;
+    expires_in?: number;
+    expires_at?: string;
+  }> {
+    const response = await this.request<{
+      success: boolean;
+      data: {
+        user: AuthUser;
+        expires_in_days: number;
+        token?: string;
+        expires_in?: number;
+        expires_at?: string;
+      };
+    }>('/api/auth/me');
+    return response.data;
+  }
+
+  async changePassword(
+    oldPassword: string,
+    newPassword: string
+  ): Promise<{ user: AuthUser; token: string; expires_in: number; expires_at: string }> {
+    const response = await this.request<{
+      success: boolean;
+      data: { user: AuthUser; token: string; expires_in: number; expires_at: string };
+    }>('/api/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify({ old_password: oldPassword, new_password: newPassword }),
+    });
+    return response.data;
   }
 }
 

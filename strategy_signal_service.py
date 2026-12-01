@@ -53,7 +53,7 @@ def save_capital_flow_snapshots(db, snapshots: List[dict]) -> int:
     return saved
 
 
-def save_strategy_run(db, strategy: str, result: dict) -> str:
+def save_strategy_run(db, strategy: str, result: dict, user_id: Optional[int] = None) -> str:
     """通用策略扫描快照保存，供跨时段验证。"""
     run_id = str(uuid.uuid4())
     for stock in result.get('stocks') or []:
@@ -67,6 +67,7 @@ def save_strategy_run(db, strategy: str, result: dict) -> str:
         if stock.get('holding_horizon'):
             details['holding_horizon'] = stock['holding_horizon']
         db.add(StrategySignal(
+            user_id=user_id,
             run_id=run_id,
             strategy=strategy,
             scan_session=result.get('session') or 'afternoon',
@@ -82,16 +83,16 @@ def save_strategy_run(db, strategy: str, result: dict) -> str:
     return run_id
 
 
-def save_four_lights_run(db, result: dict) -> str:
-    return save_strategy_run(db, 'four_lights', result)
+def save_four_lights_run(db, result: dict, user_id: Optional[int] = None) -> str:
+    return save_strategy_run(db, 'four_lights', result, user_id=user_id)
 
 
-def save_overnight_run(db, result: dict) -> str:
-    return save_strategy_run(db, 'overnight', result)
+def save_overnight_run(db, result: dict, user_id: Optional[int] = None) -> str:
+    return save_strategy_run(db, 'overnight', result, user_id=user_id)
 
 
-def save_chan_run(db, result: dict) -> str:
-    return save_strategy_run(db, 'chan', result)
+def save_chan_run(db, result: dict, user_id: Optional[int] = None) -> str:
+    return save_strategy_run(db, 'chan', result, user_id=user_id)
 
 
 def _quote_date(realtime: dict) -> date:
@@ -113,11 +114,12 @@ def _is_due(signal: StrategySignal, realtime: dict, now: datetime) -> bool:
     return quote_day > created_day
 
 
-def validate_pending_signals(db, limit: int = 30) -> int:
+def validate_pending_signals(db, limit: int = 30, user_id: Optional[int] = None) -> int:
+    query = db.query(StrategySignal).filter(StrategySignal.validation_status == 'pending')
+    if user_id is not None:
+        query = query.filter(StrategySignal.user_id == user_id)
     pending = (
-        db.query(StrategySignal)
-        .filter(StrategySignal.validation_status == 'pending')
-        .order_by(StrategySignal.created_at.asc())
+        query.order_by(StrategySignal.created_at.asc())
         .limit(limit)
         .all()
     )
@@ -149,34 +151,36 @@ def validate_pending_signals(db, limit: int = 30) -> int:
     return updated
 
 
-def delete_signal_run(db, run_id: str, strategy: Optional[str] = None) -> int:
+def delete_signal_run(db, run_id: str, strategy: Optional[str] = None, user_id: Optional[int] = None) -> int:
     """删除一次策略扫描及其全部验证记录，不影响资金流快照。"""
     query = db.query(StrategySignal).filter(StrategySignal.run_id == run_id)
     if strategy:
         query = query.filter(StrategySignal.strategy == strategy)
+    if user_id is not None:
+        query = query.filter(StrategySignal.user_id == user_id)
     deleted = query.delete(synchronize_session=False)
     if deleted:
         db.commit()
     return deleted
 
 
-def delete_all_signal_runs(db, strategy: str) -> int:
+def delete_all_signal_runs(db, strategy: str, user_id: Optional[int] = None) -> int:
     """清空某一策略的全部历史信号与验证记录。"""
-    deleted = (
-        db.query(StrategySignal)
-        .filter(StrategySignal.strategy == strategy)
-        .delete(synchronize_session=False)
-    )
+    query = db.query(StrategySignal).filter(StrategySignal.strategy == strategy)
+    if user_id is not None:
+        query = query.filter(StrategySignal.user_id == user_id)
+    deleted = query.delete(synchronize_session=False)
     if deleted:
         db.commit()
     return deleted
 
 
-def list_signal_runs(db, limit_runs: int = 10, strategy: str = 'four_lights') -> List[dict]:
+def list_signal_runs(db, limit_runs: int = 10, strategy: str = 'four_lights', user_id: Optional[int] = None) -> List[dict]:
+    query = db.query(StrategySignal).filter(StrategySignal.strategy == strategy)
+    if user_id is not None:
+        query = query.filter(StrategySignal.user_id == user_id)
     rows = (
-        db.query(StrategySignal)
-        .filter(StrategySignal.strategy == strategy)
-        .order_by(StrategySignal.created_at.desc(), StrategySignal.id.asc())
+        query.order_by(StrategySignal.created_at.desc(), StrategySignal.id.asc())
         .limit(max(1, limit_runs) * 10)
         .all()
     )

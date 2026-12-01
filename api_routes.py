@@ -17,7 +17,24 @@ from technical_indicators import calculate_indicators, get_comprehensive_data, g
 from data_formatters import format_for_ai, to_json
 import requests
 from datetime import date, timedelta
-from models import get_db, Position, SessionLocal
+from models import get_db, Position, SessionLocal, User
+from auth_service import (
+    TOKEN_MAX_AGE_SECONDS,
+    claim_legacy_data_to_user,
+    create_access_token,
+    extract_bearer_token,
+    get_current_user,
+    get_current_user_id,
+    has_unclaimed_legacy_data,
+    hash_password,
+    require_auth,
+    seed_user_defaults,
+    serialize_user,
+    validate_password,
+    validate_username,
+    verify_access_token,
+    verify_password,
+)
 from db import (
     get_watchlist, add_to_watchlist, remove_from_watchlist, update_watchlist_order,
     get_config, set_config, get_all_configs,
@@ -34,7 +51,12 @@ from overnight_strategy import scan_overnight
 from market_context_service import build_market_sentiment_context
 from market_regime import format_market_regime_for_ai, get_market_regime
 from portfolio_advisor import build_portfolio_advice, format_portfolio_advice_for_ai
-from portfolio_service import build_ai_portfolio_context
+from portfolio_service import build_ai_portfolio_context, build_portfolio_snapshot
+from trading_plan import (
+    build_quant_trading_plan,
+    extract_trading_plan_from_report,
+    format_quant_trading_plan_for_ai,
+)
 from strategy_scorer import rank_strong_stocks
 from strategy_multi_select import (
     build_strategy_decision_prompt,
@@ -93,6 +115,26 @@ def _infer_agent_role(agent) -> str:
     if atype == 'review' or '复盘' in name:
         return 'review'
     return 'technical'
+
+
+DEFAULT_MODEL_MAP = {
+    'openai': 'gpt-3.5-turbo',
+    'deepseek': 'deepseek-chat',
+    'qwen': 'qwen-flash',
+    'gemini': 'gemini-2.5-flash',
+    'siliconflow': 'Qwen/Qwen3-32B',
+    'grok': 'grok-4-1-fast-reasoning',
+}
+
+
+def _resolve_user_ai_config(override_api_key=None, override_provider=None, override_model=None, agent=None):
+    """纯本地 Key 解析：仅从请求透传的密钥与服务商读取，绝不读取服务器数据库密钥。"""
+    provider = (override_provider or (agent.ai_provider if agent else None) or 'deepseek').strip()
+    api_key = (override_api_key or '').strip()
+    if not api_key:
+        raise ValueError(f'未配置 {provider} API Key：请在「配置」页输入您自己的密钥（仅保存在浏览器本地，不上传服务器）')
+    model = (override_model or (agent.model if agent else None) or DEFAULT_MODEL_MAP.get(provider, 'deepseek-chat')).strip()
+    return provider, api_key, model
 
 
 def _extract_ai_overrides(body=None):
@@ -182,6 +224,155 @@ def register_routes(app):
             'timestamp': datetime.now().isoformat(),
             'service': '新浪股票API服务'
         })
+
+    # ==================== 用户认证与长效会话 API ====================
+
+    @app.route('/api/auth/status', methods=['GET'])
+    def auth_status_api():
+        db = SessionLocal()
+        try:
+            user_count = db.query(User).count()
+            return jsonify({
+                'success': True,
+                'data': {
+                    'has_users': user_count > 0,
+                    'has_legacy_data': has_unclaimed_legacy_data(db),
+                    'session_days': TOKEN_MAX_AGE_SECONDS // 86400,
+                },
+            })
+        finally:
+            db.close()
+
+    @app.route('/api/auth/register', methods=['POST'])
+    def auth_register_api():
+        body = request.get_json(silent=True) or {}
+        db = SessionLocal()
+        try:
+            username = validate_username(body.get('username') or '')
+            password = validate_password(body.get('password') or '')
+            display_name = str(body.get('display_name') or '').strip()[:60] or username
+
+            if db.query(User).filter(User.username == username).first():
+                return jsonify({'success': False, 'error': '用户名已存在'}), 409
+
+            is_first_user = db.query(User).count() == 0
+            user = User(
+                username=username,
+                display_name=display_name,
+                password_hash=hash_password(password),
+                is_admin=is_first_user,
+                is_active=True,
+                last_login_at=datetime.now(),
+            )
+            db.add(user)
+            db.commit()
+            db.refresh(user)
+
+            if is_first_user and body.get('claim_legacy') and has_unclaimed_legacy_data(db):
+                claim_legacy_data_to_user(db, user.id)
+            seed_user_defaults(db, user.id)
+
+            token_info = create_access_token(user)
+            return jsonify({
+                'success': True,
+                'data': {
+                    'user': serialize_user(user),
+                    'token': token_info['token'],
+                    'expires_in': token_info['expires_in'],
+                    'expires_at': token_info['expires_at'],
+                    'expires_in_days': TOKEN_MAX_AGE_SECONDS // 86400,
+                },
+            }), 201
+        except ValueError as exc:
+            db.rollback()
+            return jsonify({'success': False, 'error': str(exc)}), 400
+        except Exception as exc:
+            db.rollback()
+            return jsonify({'success': False, 'error': f'注册失败: {str(exc)}'}), 500
+        finally:
+            db.close()
+
+    @app.route('/api/auth/login', methods=['POST'])
+    def auth_login_api():
+        body = request.get_json(silent=True) or {}
+        username = str(body.get('username') or '').strip()
+        password = str(body.get('password') or '')
+        if not username or not password:
+            return jsonify({'success': False, 'error': '请输入用户名和密码'}), 400
+        db = SessionLocal()
+        try:
+            user = db.query(User).filter(User.username == username, User.is_active == True).first()
+            if not user or not verify_password(password, user.password_hash):
+                return jsonify({'success': False, 'error': '用户名或密码错误'}), 401
+            user.last_login_at = datetime.now()
+            db.commit()
+            db.refresh(user)
+            token_info = create_access_token(user)
+            return jsonify({
+                'success': True,
+                'data': {
+                    'user': serialize_user(user),
+                    'token': token_info['token'],
+                    'expires_in': token_info['expires_in'],
+                    'expires_at': token_info['expires_at'],
+                    'expires_in_days': TOKEN_MAX_AGE_SECONDS // 86400,
+                },
+            })
+        finally:
+            db.close()
+
+    @app.route('/api/auth/me', methods=['GET'])
+    @require_auth
+    def auth_me_api():
+        user = get_current_user()
+        token = extract_bearer_token()
+        db = SessionLocal()
+        try:
+            verified = verify_access_token(db, token)
+            should_renew = verified[1] if verified else False
+            payload = {'user': serialize_user(user), 'expires_in_days': TOKEN_MAX_AGE_SECONDS // 86400}
+            if should_renew:
+                refreshed = create_access_token(user)
+                payload.update({
+                    'token': refreshed['token'],
+                    'expires_in': refreshed['expires_in'],
+                    'expires_at': refreshed['expires_at'],
+                })
+            return jsonify({'success': True, 'data': payload})
+        finally:
+            db.close()
+
+    @app.route('/api/auth/change-password', methods=['POST'])
+    @require_auth
+    def auth_change_password_api():
+        body = request.get_json(silent=True) or {}
+        old_password = str(body.get('old_password') or '')
+        new_password = str(body.get('new_password') or '')
+        user_id = get_current_user_id()
+        db = SessionLocal()
+        try:
+            validate_password(new_password)
+            user = db.query(User).filter(User.id == user_id).first()
+            if not user or not verify_password(old_password, user.password_hash):
+                return jsonify({'success': False, 'error': '原密码不正确'}), 400
+            user.password_hash = hash_password(new_password)
+            db.commit()
+            db.refresh(user)
+            token_info = create_access_token(user)
+            return jsonify({
+                'success': True,
+                'data': {
+                    'user': serialize_user(user),
+                    'token': token_info['token'],
+                    'expires_in': token_info['expires_in'],
+                    'expires_at': token_info['expires_at'],
+                },
+            })
+        except ValueError as exc:
+            db.rollback()
+            return jsonify({'success': False, 'error': str(exc)}), 400
+        finally:
+            db.close()
 
     @app.route('/api/sina/comprehensive/<code>')
     def get_sina_comprehensive(code):
@@ -658,11 +849,13 @@ def register_routes(app):
     # ==================== 自选股API ====================
     
     @app.route('/api/watchlist', methods=['GET'])
+    @require_auth
     def get_watchlist_api():
-        """获取自选股列表"""
+        """获取当前用户自选股列表"""
+        user_id = get_current_user_id()
         db = next(get_db())
         try:
-            items = get_watchlist(db)
+            items = get_watchlist(db, user_id=user_id)
             return jsonify({
                 'success': True,
                 'data': [{'id': item.id, 'code': item.code, 'name': item.name, 'sort_order': item.sort_order} for item in items]
@@ -673,17 +866,19 @@ def register_routes(app):
             db.close()
     
     @app.route('/api/watchlist', methods=['POST'])
+    @require_auth
     def add_watchlist_api():
-        """添加自选股"""
+        """添加当前用户自选股"""
+        user_id = get_current_user_id()
         db = next(get_db())
         try:
-            data = request.json
+            data = request.json or {}
             code = data.get('code', '').strip()
             if not code or len(code) != 6:
                 return jsonify({'success': False, 'error': '股票代码格式错误'}), 400
             
             name = data.get('name', '')
-            item = add_to_watchlist(db, code, name)
+            item = add_to_watchlist(db, code, name, user_id=user_id)
             return jsonify({
                 'success': True,
                 'data': {'id': item.id, 'code': item.code, 'name': item.name}
@@ -694,11 +889,13 @@ def register_routes(app):
             db.close()
     
     @app.route('/api/watchlist/<code>', methods=['DELETE'])
+    @require_auth
     def remove_watchlist_api(code):
-        """移除自选股"""
+        """移除当前用户自选股"""
+        user_id = get_current_user_id()
         db = next(get_db())
         try:
-            success = remove_from_watchlist(db, code)
+            success = remove_from_watchlist(db, code, user_id=user_id)
             return jsonify({'success': success})
         except Exception as e:
             return jsonify({'success': False, 'error': str(e)}), 500
@@ -706,13 +903,15 @@ def register_routes(app):
             db.close()
     
     @app.route('/api/watchlist/order', methods=['POST'])
+    @require_auth
     def update_watchlist_order_api():
-        """更新自选股排序"""
+        """更新当前用户自选股排序"""
+        user_id = get_current_user_id()
         db = next(get_db())
         try:
-            data = request.json
+            data = request.json or {}
             orders = data.get('orders', [])  # [{'code': '000001', 'sort_order': 0}, ...]
-            update_watchlist_order(db, [(item['code'], item['sort_order']) for item in orders])
+            update_watchlist_order(db, [(item['code'], item['sort_order']) for item in orders], user_id=user_id)
             return jsonify({'success': True})
         except Exception as e:
             return jsonify({'success': False, 'error': str(e)}), 500
@@ -722,29 +921,29 @@ def register_routes(app):
     # ==================== 配置API ====================
     
     @app.route('/api/config', methods=['GET'])
+    @require_auth
     def get_config_api():
-        """获取所有配置（敏感API Key自动脱敏，不在响应中回传明文）"""
+        """获取当前用户非敏感配置（API Key 永不落库）"""
+        user_id = get_current_user_id()
         db = next(get_db())
         try:
-            configs = get_all_configs(db)
-            masked = {
-                k: ('***' if ('api_key' in k.lower() and v) else v)
-                for k, v in configs.items()
-            }
-            return jsonify({'success': True, 'data': masked})
+            configs = get_all_configs(db, user_id=user_id)
+            return jsonify({'success': True, 'data': configs})
         except Exception as e:
             return jsonify({'success': False, 'error': str(e)}), 500
         finally:
             db.close()
     
     @app.route('/api/config/<key>', methods=['GET'])
+    @require_auth
     def get_config_key_api(key):
-        """获取单个配置（敏感API Key自动脱敏）"""
+        """获取当前用户单个配置（严禁读取 API Key）"""
+        if 'api_key' in str(key).lower():
+            return jsonify({'success': True, 'data': {key: None}})
+        user_id = get_current_user_id()
         db = next(get_db())
         try:
-            value = get_config(db, key)
-            if 'api_key' in str(key).lower() and value:
-                value = '***'
+            value = get_config(db, key, user_id=user_id)
             return jsonify({'success': True, 'data': {key: value}})
         except Exception as e:
             return jsonify({'success': False, 'error': str(e)}), 500
@@ -752,14 +951,18 @@ def register_routes(app):
             db.close()
     
     @app.route('/api/config/<key>', methods=['POST'])
+    @require_auth
     def set_config_api(key):
-        """设置配置"""
+        """设置当前用户非敏感配置（禁止写入 API Key 或凭据）"""
+        user_id = get_current_user_id()
         db = next(get_db())
         try:
-            data = request.json
+            data = request.json or {}
             value = data.get('value', '')
-            set_config(db, key, value)
+            set_config(db, key, value, user_id=user_id)
             return jsonify({'success': True})
+        except ValueError as e:
+            return jsonify({'success': False, 'error': str(e)}), 400
         except Exception as e:
             return jsonify({'success': False, 'error': str(e)}), 500
         finally:
@@ -768,12 +971,14 @@ def register_routes(app):
     # ==================== Agent API ====================
     
     @app.route('/api/agents', methods=['GET'])
+    @require_auth
     def get_agents_api():
-        """获取所有Agent"""
+        """获取当前用户的全部Agent"""
+        user_id = get_current_user_id()
         db = next(get_db())
         try:
             enabled_only = request.args.get('enabled_only', 'false').lower() == 'true'
-            agents = get_agents(db, enabled_only)
+            agents = get_agents(db, enabled_only, user_id=user_id)
             return jsonify({
                 'success': True,
                 'data': [{
@@ -793,11 +998,13 @@ def register_routes(app):
             db.close()
     
     @app.route('/api/agents', methods=['POST'])
+    @require_auth
     def create_agent_api():
-        """创建Agent"""
+        """为当前用户创建Agent"""
+        user_id = get_current_user_id()
         db = next(get_db())
         try:
-            data = request.json
+            data = request.json or {}
             agent = create_agent(
                 db,
                 name=data.get('name'),
@@ -806,7 +1013,8 @@ def register_routes(app):
                 ai_provider=data.get('ai_provider'),
                 model=data.get('model'),
                 enabled=data.get('enabled', True),
-                sort_order=data.get('sort_order', 0)
+                sort_order=data.get('sort_order', 0),
+                user_id=user_id,
             )
             return jsonify({'success': True, 'data': {'id': agent.id}})
         except Exception as e:
@@ -815,24 +1023,30 @@ def register_routes(app):
             db.close()
     
     @app.route('/api/agents/<int:agent_id>', methods=['PUT'])
+    @require_auth
     def update_agent_api(agent_id):
-        """更新Agent"""
+        """更新当前用户的Agent"""
+        user_id = get_current_user_id()
         db = next(get_db())
         try:
-            data = request.json
-            agent = update_agent(db, agent_id, **data)
-            return jsonify({'success': agent is not None, 'data': {'id': agent.id} if agent else None})
+            data = request.json or {}
+            agent = update_agent(db, agent_id, user_id=user_id, **data)
+            if not agent:
+                return jsonify({'success': False, 'error': 'Agent不存在'}), 404
+            return jsonify({'success': True, 'data': {'id': agent.id}})
         except Exception as e:
             return jsonify({'success': False, 'error': str(e)}), 500
         finally:
             db.close()
     
     @app.route('/api/agents/<int:agent_id>', methods=['DELETE'])
+    @require_auth
     def delete_agent_api(agent_id):
-        """删除Agent"""
+        """删除当前用户的Agent"""
+        user_id = get_current_user_id()
         db = next(get_db())
         try:
-            success = delete_agent(db, agent_id)
+            success = delete_agent(db, agent_id, user_id=user_id)
             return jsonify({'success': success})
         except Exception as e:
             return jsonify({'success': False, 'error': str(e)}), 500
@@ -842,8 +1056,9 @@ def register_routes(app):
     # ==================== AI服务工具API ====================
     
     @app.route('/api/ai/models', methods=['GET', 'POST'])
+    @require_auth
     def get_ai_models():
-        """获取指定AI提供商的可用模型列表（优先使用POST Body或请求头传递Key，避免Key进入URL日志）"""
+        """获取指定AI提供商的可用模型列表（仅使用请求透传Key，不读取服务端数据库）"""
         try:
             body = request.get_json(silent=True) or {} if request.method == 'POST' else {}
             provider = body.get('provider') or request.args.get('provider')
@@ -855,18 +1070,8 @@ def register_routes(app):
             
             if not provider:
                 return jsonify({'success': False, 'error': '缺少provider参数'}), 400
-            
             if not api_key:
-                # 尝试从数据库获取
-                db = next(get_db())
-                try:
-                    api_key_key = f'{provider}_api_key'
-                    api_key = get_config(db, api_key_key)
-                finally:
-                    db.close()
-            
-            if not api_key:
-                return jsonify({'success': False, 'error': '未配置API Key'}), 400
+                return jsonify({'success': False, 'error': '请在本地配置页面输入您自己的 API Key'}), 400
             
             models = AIService.get_models(provider, api_key)
             return jsonify({
@@ -879,10 +1084,11 @@ def register_routes(app):
             return jsonify({'success': False, 'error': error_msg}), 500
     
     @app.route('/api/ai/test', methods=['POST'])
+    @require_auth
     def test_ai_connection():
         """测试AI服务连接"""
         try:
-            data = request.json
+            data = request.json or {}
             provider = data.get('provider')
             api_key = data.get('api_key')
             model = data.get('model')
@@ -945,6 +1151,7 @@ def register_routes(app):
         override_api_key=None,
         override_provider=None,
         override_model=None,
+        user_id=None,
     ):
         db = SessionLocal()
         try:
@@ -952,7 +1159,7 @@ def register_routes(app):
 
             agents = []
             for agent_id in agent_ids:
-                agent = get_agent(db, agent_id)
+                agent = get_agent(db, agent_id, user_id=user_id)
                 if not agent or not agent.enabled:
                     raise ValueError(f'Agent不存在或未启用: {agent_id}')
                 agents.append(agent)
@@ -961,11 +1168,22 @@ def register_routes(app):
             print(f"[API] 获取股票数据（辩论）: {code_str}")
             stock_data = get_comprehensive_data_with_indicators(code_str)
             formatted_data = format_for_ai(stock_data)
-            portfolio_context = build_ai_portfolio_context(db, code_str)
+            portfolio_snapshot = build_portfolio_snapshot(db, user_id=user_id)
+            portfolio_context = build_ai_portfolio_context(db, code_str, user_id=user_id)
+            regime_snapshot = None
             try:
-                market_regime_context = format_market_regime_for_ai(get_market_regime())
+                regime_snapshot = get_market_regime()
+                market_regime_context = format_market_regime_for_ai(regime_snapshot)
             except Exception:
                 market_regime_context = "【A股市场情绪周期】暂不可用"
+
+            quant_plan = build_quant_trading_plan(code_str, stock_data, regime_snapshot, portfolio_snapshot)
+            quant_plan_text = format_quant_trading_plan_for_ai(quant_plan)
+            _update_debate_job(
+                db,
+                job_id,
+                meta={'mode': 'single_stock', 'trading_plan': quant_plan},
+            )
 
             # 获取舆情数据（新闻+帖子）
             try:
@@ -996,12 +1214,12 @@ def register_routes(app):
             }
 
             def resolve_agent_config(agent):
-                provider = override_provider or agent.ai_provider or get_config(db, 'default_ai_provider', 'openai')
-                api_key = override_api_key or get_config(db, f'{provider}_api_key')
-                if not api_key:
-                    raise ValueError(f'未配置{provider} API Key（请在设置页本地配置）')
-                model = override_model or agent.model or get_config(db, f'{provider}_model', default_model_map.get(provider, 'gpt-3.5-turbo'))
-                return provider, api_key, model
+                return _resolve_user_ai_config(
+                    override_api_key=override_api_key,
+                    override_provider=override_provider,
+                    override_model=override_model,
+                    agent=agent,
+                )
 
             steps = []
             analysis_memory = {agent.id: [] for agent in agents}
@@ -1026,10 +1244,11 @@ def register_routes(app):
                         f"{market_regime_context}\n\n"
                         f"Stock Data:\n{get_role_data(agent)}\n\n"
                         f"{portfolio_context}\n\n"
+                        f"{quant_plan_text}\n\n"
                         f"Sentiment Data:\n{sentiment_text}\n\n"
                         f"Round {round_idx} Analysis:\n"
-                        "Build on your previous analysis and cite exact numbers from the data above. "
-                        "Do NOT fabricate missing fields.\n\n"
+                        "Build on your previous analysis, cite exact numbers from the data above, and propose concrete entry/pullback/breakout/stop-loss or T-trade levels. "
+                        "Avoid vague '观望/不操作' advice; specify trigger prices if waiting. Do NOT fabricate missing fields.\n\n"
                         f"Previous Analysis (if any):\n{prev_analysis}\n\n"
                         f"Please provide your analysis in Chinese."
                     ))
@@ -1091,13 +1310,14 @@ def register_routes(app):
                         f"{market_regime_context}\n\n"
                         f"Current Stock Data:\n{get_role_data(agent)}\n\n"
                         f"{portfolio_context}\n\n"
+                        f"{quant_plan_text}\n\n"
                         f"Sentiment Data:\n{sentiment_text}\n\n"
                         f"Debate Round {round_idx}:\n"
                         "Respond strictly using this 3-part structure:\n"
-                        "1. 【核心共识】Points you validate from peers with concrete evidence.\n"
-                        "2. 【关键反驳与风险】Specific peer assumptions you challenge using price/Chan/capital/regime facts.\n"
-                        "3. 【立场修正与置信度(0-100)】Updated conclusion, stance, and confidence score.\n"
-                        "Do not politely agree without evidence, and never invent missing data.\n\n"
+                        "1. 【核心共识与有效支撑】Points and structural/capital/fundamental strengths validated by data.\n"
+                        "2. 【分歧与风险边界】Specific risks or peer assumptions you challenge using exact price/Chan/capital facts.\n"
+                        "3. 【可执行交易方案修正与置信度(0-100)】State concrete action (立即分批低吸 / 挂单回踩低吸 / 右侧突破追击 / 持仓做T降本或减仓 / 仅在破位时回避并给企稳回补价) with exact price levels and confidence score.\n"
+                        "Do not politely agree without evidence, and never default to lazy '什么都不做/观望'.\n\n"
                         f"Other agents' latest analyses:\n{other_latest}\n\n"
                         f"Recent Debate History:\n{recent_debate}\n\n"
                         "Please provide your debate response in Chinese."
@@ -1132,11 +1352,11 @@ def register_routes(app):
                         _update_debate_job(db, job_id, steps=steps, progress=progress)
 
             # 资深操作员记录与最终报告
-            operator_provider = override_provider or get_config(db, 'default_ai_provider', 'openai')
-            operator_api_key = override_api_key or get_config(db, f'{operator_provider}_api_key')
-            if not operator_api_key:
-                raise ValueError(f'未配置{operator_provider} API Key（请在设置页本地配置）')
-            operator_model = override_model or get_config(db, f'{operator_provider}_model', default_model_map.get(operator_provider, 'gpt-3.5-turbo'))
+            operator_provider, operator_api_key, operator_model = _resolve_user_ai_config(
+                override_api_key=override_api_key,
+                override_provider=override_provider,
+                override_model=override_model,
+            )
 
             transcript = "\n\n".join([
                 f"[{item['phase']} R{item['round']}] {item['agent_name']}:\n{item['content']}"
@@ -1144,26 +1364,49 @@ def register_routes(app):
             ])
 
             operator_prompt = (
-                "You are a senior trading operator and debate recorder.\n"
-                "Based on the Market Regime Snapshot, Chan Theory structures, multi-agent analysis, and debate transcript, "
-                "produce a final research report in Markdown.\n"
+                "You are a pragmatic A-share senior trading operator and decision maker.\n"
+                "Based on the Market Regime Snapshot, Quantitative Trading Baseline, Chan Theory structures, multi-agent analysis, and debate transcript, "
+                "produce an actionable final trading research report in Chinese Markdown.\n"
                 "The report must include sections: 市场情绪与大盘环境, Basic Info, Overview, Key Points by Agent, Debate Summary, Risks, Final Recommendation.\n"
-                "Use tables and bullet points where appropriate for readability.\n"
-                "Provide a clear trading operation suggestion in the Final Recommendation section, including "
-                "position percentage and amount (in 100-share lots), entry range, structural stop loss (anchored to Chan ZD/ZG or key support), "
-                "take profit, validity period and invalidation conditions. "
-                "NO TRADE / 空仓观望 is strongly recommended when market regime is 退潮防御 or risk-reward is poor.\n\n"
+                "CRITICAL TRADING DISCIPLINE (Eliminate over-conservative paralysis):\n"
+                "- NEVER give a lazy blanket conclusion like '建议观望 / 暂不操作'. Traders use conditional orders and position sizing to manage uncertainty.\n"
+                "- If currently HOLDING this stock: you MUST give an explicit holding execution plan combining 持仓做T高抛低吸区间 / 回踩补仓降本线 / 反抽减仓兑现线 / 结构止损线.\n"
+                "- If NOT holding this stock: pick the best concrete execution stance from:\n"
+                "  1) 【现价分批低吸】(buy in batches if already near 1B/2B/3B/key support with decent R:R),\n"
+                "  2) 【挂单回踩低吸 / 右侧突破条件单】(when current price is slightly stretched or waiting confirmation, give exact limit-buy zone + breakout trigger + trial position %),\n"
+                "  3) 【结构破位暂回避】(ONLY if Daily shows 3S/1S breakdown below key support, and MUST still give exact recovery/re-entry trigger price).\n"
+                "- Even in 退潮防御 regime, do NOT simply say do nothing — give light trial limit-bid zones at deep structural support (e.g. 10% position / X lots) or T-trade bounds.\n"
+                "- Follow A-share rules strictly (100 shares = 1 lot, T+1 sell constraint). Even if user cash is currently 0, also reference the simulated baseline capital from 【量化结构交易基线】 to provide realistic仓位%.\n\n"
                 f"{market_regime_context}\n\n"
+                f"{quant_plan_text}\n\n"
                 f"Stock Data (key fields):\n{formatted_data}\n\n"
                 f"{portfolio_context}\n\n"
                 f"Sentiment Summary:\n{sentiment_text}\n\n"
                 f"Transcript:\n{transcript}\n\n"
-                "Please output the report in Chinese."
+                "At the VERY END of your response, append a fenced JSON block tagged ```trading_plan with your calibrated numeric plan so the UI trading card can render it directly:\n"
+                "```trading_plan\n"
+                "{\"action_code\":\"CONDITIONAL_ENTRY\",\"action_label\":\"挂单低吸（回踩MA5/30m ZG触发）\","
+                "\"pullback_buy_low\":10.00,\"pullback_buy_high\":10.30,\"breakout_trigger\":10.80,"
+                "\"stop_loss\":9.60,\"take_profit_1\":11.20,\"take_profit_2\":11.90,"
+                "\"suggested_position_pct\":15,\"t_trade_buy\":null,\"t_trade_sell\":null,"
+                "\"trigger_condition\":\"具体触发执行条件\",\"invalidation_condition\":\"跌破止损线即失效\",\"reason\":\"一句话核心交易逻辑\"}\n"
+                "```\n"
+                "Output the report in Chinese."
             )
 
             try:
-                report_md = AIService.call_agent(operator_provider, operator_api_key, operator_model, operator_prompt)
-                _update_debate_job(db, job_id, status='completed', progress=100, report_md=report_md, steps=steps, error=None)
+                raw_report_md = AIService.call_agent(operator_provider, operator_api_key, operator_model, operator_prompt)
+                report_md, final_plan = extract_trading_plan_from_report(raw_report_md, quant_plan)
+                _update_debate_job(
+                    db,
+                    job_id,
+                    status='completed',
+                    progress=100,
+                    report_md=report_md,
+                    steps=steps,
+                    error=None,
+                    meta={'mode': 'single_stock', 'trading_plan': final_plan},
+                )
             except Exception as e:
                 fallback_report = (
                     "## 报告生成失败（已提供原始记录）\n\n"
@@ -1191,6 +1434,7 @@ def register_routes(app):
         strategy_profile=None,
         override_provider=None,
         override_model=None,
+        user_id=None,
     ):
         db = SessionLocal()
         try:
@@ -1198,26 +1442,17 @@ def register_routes(app):
 
             agents = []
             for agent_id in agent_ids:
-                agent = get_agent(db, agent_id)
+                agent = get_agent(db, agent_id, user_id=user_id)
                 if not agent or not agent.enabled:
                     raise ValueError(f'Agent不存在或未启用: {agent_id}')
                 agents.append(agent)
 
-            default_model_map = {
-                'openai': 'gpt-3.5-turbo',
-                'deepseek': 'deepseek-chat',
-                'qwen': 'qwen-turbo',
-                'gemini': 'gemini-pro',
-                'siliconflow': 'Qwen/Qwen2.5-7B-Instruct',
-                'grok': 'grok-4-0709'
-            }
-
-            # 固定裁判，不使用数据库Agent。若提供override_api_key/provider/model则优先使用。
-            operator_provider = override_provider or get_config(db, 'default_ai_provider', 'openai')
-            operator_api_key = override_api_key or get_config(db, f'{operator_provider}_api_key')
-            if not operator_api_key:
-                raise ValueError(f'未配置{operator_provider} API Key（请在设置页本地配置）')
-            operator_model = override_model or get_config(db, f'{operator_provider}_model', default_model_map.get(operator_provider, 'gpt-3.5-turbo'))
+            # 固定裁判，不使用数据库Agent。严格使用前端透传的本地 Key。
+            operator_provider, operator_api_key, operator_model = _resolve_user_ai_config(
+                override_api_key=override_api_key,
+                override_provider=override_provider,
+                override_model=override_model,
+            )
 
             # 获取多股票数据
             stock_blocks = []
@@ -1235,7 +1470,7 @@ def register_routes(app):
                     stock_blocks.append(f"Stock {code_str}:\nData unavailable: {str(e)}")
 
             combined_data = "\n\n".join(stock_blocks)
-            portfolio_context = build_ai_portfolio_context(db)
+            portfolio_context = build_ai_portfolio_context(db, user_id=user_id)
             try:
                 market_regime_context = format_market_regime_for_ai(get_market_regime())
             except Exception:
@@ -1252,12 +1487,12 @@ def register_routes(app):
             score_context = f"{market_regime_context}\n\n{strategy_brief}\n\n"
 
             def resolve_agent_config(agent):
-                provider = override_provider or agent.ai_provider or get_config(db, 'default_ai_provider', 'openai')
-                api_key = override_api_key or get_config(db, f'{provider}_api_key')
-                if not api_key:
-                    raise ValueError(f'未配置{provider} API Key（请在设置页本地配置）')
-                model = override_model or agent.model or get_config(db, f'{provider}_model', default_model_map.get(provider, 'gpt-3.5-turbo'))
-                return provider, api_key, model
+                return _resolve_user_ai_config(
+                    override_api_key=override_api_key,
+                    override_provider=override_provider,
+                    override_model=override_model,
+                    agent=agent,
+                )
 
             steps = []
             analysis_memory = {agent.id: [] for agent in agents}
@@ -1436,22 +1671,26 @@ def register_routes(app):
         override_api_key=None,
         override_provider=None,
         override_model=None,
+        user_id=None,
     ):
         db = SessionLocal()
         try:
             _update_debate_job(db, job_id, status='running', progress=5)
             agents = []
             for agent_id in agent_ids:
-                agent = get_agent(db, agent_id)
+                agent = get_agent(db, agent_id, user_id=user_id)
                 if not agent or not agent.enabled:
                     raise ValueError(f'Agent不存在或未启用: {agent_id}')
                 agents.append(agent)
 
-            positions = db.query(Position).order_by(Position.updated_at.desc()).all()
+            pos_query = db.query(Position)
+            if user_id is not None:
+                pos_query = pos_query.filter(Position.user_id == user_id)
+            positions = pos_query.order_by(Position.updated_at.desc()).all()
             if not positions:
                 raise ValueError('当前没有持仓，无法执行组合分析')
 
-            portfolio_context = build_ai_portfolio_context(db)
+            portfolio_context = build_ai_portfolio_context(db, user_id=user_id)
             market_context = build_market_sentiment_context()
 
             def _fetch_holding_bundle(pos):
@@ -1517,7 +1756,7 @@ def register_routes(app):
                             f"持仓 {pos.name or pos.code}({pos.code}): 数据格式化异常 {str(exc)}"
                         )
             holding_market_data = '\n\n'.join(stock_blocks)
-            advice_report = build_portfolio_advice(db, preloaded_bundles=preloaded_bundles)
+            advice_report = build_portfolio_advice(db, preloaded_bundles=preloaded_bundles, user_id=user_id)
             advice_context = format_portfolio_advice_for_ai(advice_report)
 
             default_model_map = {
@@ -1530,16 +1769,12 @@ def register_routes(app):
             }
 
             def resolve_agent_config(agent):
-                provider = override_provider or agent.ai_provider or get_config(db, 'default_ai_provider', 'openai')
-                api_key = override_api_key or get_config(db, f'{provider}_api_key')
-                if not api_key:
-                    raise ValueError(f'未配置{provider} API Key（请在设置页本地配置）')
-                model = override_model or agent.model or get_config(
-                    db,
-                    f'{provider}_model',
-                    default_model_map.get(provider, 'gpt-3.5-turbo'),
+                return _resolve_user_ai_config(
+                    override_api_key=override_api_key,
+                    override_provider=override_provider,
+                    override_model=override_model,
+                    agent=agent,
                 )
-                return provider, api_key, model
 
             common_instruction = (
                 "This is a portfolio-level decision, not an isolated stock recommendation. "
@@ -1592,14 +1827,10 @@ def register_routes(app):
             transcript = '\n\n'.join(
                 f"{step['agent_name']}:\n{step['content']}" for step in steps
             )
-            operator_provider = override_provider or get_config(db, 'default_ai_provider', 'openai')
-            operator_api_key = override_api_key or get_config(db, f'{operator_provider}_api_key')
-            if not operator_api_key:
-                raise ValueError(f'未配置{operator_provider} API Key（请在设置页本地配置）')
-            operator_model = override_model or get_config(
-                db,
-                f'{operator_provider}_model',
-                default_model_map.get(operator_provider, 'gpt-3.5-turbo'),
+            operator_provider, operator_api_key, operator_model = _resolve_user_ai_config(
+                override_api_key=override_api_key,
+                override_provider=override_provider,
+                override_model=override_model,
             )
             final_prompt = (
                 "You are the chief portfolio manager. Produce one decisive Chinese Markdown account action plan.\n"
@@ -1648,8 +1879,10 @@ def register_routes(app):
             db.close()
 
     @app.route('/api/portfolio/analyze', methods=['POST'])
+    @require_auth
     def start_portfolio_analysis_api():
-        """启动账户、市场情绪和全部持仓的一键组合分析。"""
+        """启动当前用户账户、市场情绪和全部持仓的一键组合分析。"""
+        user_id = get_current_user_id()
         try:
             body = request.get_json(silent=True) or {}
             agent_ids = body.get('agent_ids') or []
@@ -1657,19 +1890,14 @@ def register_routes(app):
             if not isinstance(agent_ids, list) or len(agent_ids) < 2:
                 return jsonify({'success': False, 'error': '至少选择2个Agent'}), 400
 
-            # 前置校验：确保AI Key已配置
-            db_check = SessionLocal()
             try:
-                _chk_provider = override_provider or get_config(db_check, 'default_ai_provider', 'openai')
-                _chk_key = override_api_key or get_config(db_check, f'{_chk_provider}_api_key')
-                if not _chk_key:
-                    return jsonify({'success': False, 'error': f'未配置{_chk_provider} API Key，请在设置页配置或通过浏览器传入Key'}), 400
-            finally:
-                db_check.close()
+                _resolve_user_ai_config(override_api_key, override_provider, override_model)
+            except ValueError as exc:
+                return jsonify({'success': False, 'error': str(exc)}), 400
 
             db = SessionLocal()
             try:
-                positions = db.query(Position).all()
+                positions = db.query(Position).filter(Position.user_id == user_id).all()
                 if not positions:
                     return jsonify({'success': False, 'error': '当前没有持仓'}), 400
                 job_id = str(uuid.uuid4())
@@ -1684,13 +1912,14 @@ def register_routes(app):
                     1,
                     1,
                     meta={'mode': 'portfolio', 'codes': codes},
+                    user_id=user_id,
                 )
             finally:
                 db.close()
 
             threading.Thread(
                 target=_run_portfolio_analysis_job,
-                args=(job_id, agent_ids, override_api_key, override_provider, override_model),
+                args=(job_id, agent_ids, override_api_key, override_provider, override_model, user_id),
                 daemon=True,
             ).start()
             return jsonify({'success': True, 'data': {'job_id': job_id, 'name': job_name}})
@@ -1698,8 +1927,10 @@ def register_routes(app):
             return jsonify({'success': False, 'error': str(exc)}), 500
 
     @app.route('/api/ai/debate/start/<code>', methods=['POST'])
+    @require_auth
     def start_debate_job_api(code):
         """启动多Agent辩论任务（后台执行）"""
+        user_id = get_current_user_id()
         try:
             code_str = str(code).strip()
             if not code_str.isdigit() or len(code_str) != 6:
@@ -1714,15 +1945,10 @@ def register_routes(app):
             if not isinstance(agent_ids, list) or len(agent_ids) < 2:
                 return jsonify({'success': False, 'error': '至少需要选择2个Agent参与辩论'}), 400
 
-            # 前置校验：确保AI Key已配置
-            _db_key_check = next(get_db())
             try:
-                _chk_provider2 = override_provider or get_config(_db_key_check, 'default_ai_provider', 'openai')
-                _chk_key2 = override_api_key or get_config(_db_key_check, f'{_chk_provider2}_api_key')
-                if not _chk_key2:
-                    return jsonify({'success': False, 'error': f'未配置{_chk_provider2} API Key，请在设置页配置或通过浏览器传入Key'}), 400
-            finally:
-                _db_key_check.close()
+                _resolve_user_ai_config(override_api_key, override_provider, override_model)
+            except ValueError as exc:
+                return jsonify({'success': False, 'error': str(exc)}), 400
 
             job_id = str(uuid.uuid4())
             # 生成任务名称：股票名 + 日期
@@ -1735,7 +1961,9 @@ def register_routes(app):
 
             db = next(get_db())
             try:
-                create_debate_job(db, job_id, code_str, job_name, agent_ids, analysis_rounds, debate_rounds)
+                create_debate_job(
+                    db, job_id, code_str, job_name, agent_ids, analysis_rounds, debate_rounds, user_id=user_id
+                )
             finally:
                 db.close()
 
@@ -1750,6 +1978,7 @@ def register_routes(app):
                     override_api_key,
                     override_provider,
                     override_model,
+                    user_id,
                 ),
                 daemon=True
             )
@@ -1762,8 +1991,10 @@ def register_routes(app):
             return jsonify({'success': False, 'error': error_msg}), 500
 
     @app.route('/api/ai/debate/start_multi', methods=['POST'])
+    @require_auth
     def start_multi_debate_job_api():
         """启动多选一辩论任务（后台执行）"""
+        user_id = get_current_user_id()
         try:
             data = request.json or {}
             codes = data.get('codes', [])
@@ -1789,15 +2020,10 @@ def register_routes(app):
             if not all(code.isdigit() and len(code) == 6 for code in codes):
                 return jsonify({'success': False, 'error': '股票代码格式错误'}), 400
 
-            # 前置校验：确保AI Key已配置
-            _db_key_check3 = next(get_db())
             try:
-                _chk_provider3 = override_provider or get_config(_db_key_check3, 'default_ai_provider', 'openai')
-                _chk_key3 = override_api_key or get_config(_db_key_check3, f'{_chk_provider3}_api_key')
-                if not _chk_key3:
-                    return jsonify({'success': False, 'error': f'未配置{_chk_provider3} API Key，请在设置页配置或通过浏览器传入Key'}), 400
-            finally:
-                _db_key_check3.close()
+                _resolve_user_ai_config(override_api_key, override_provider, override_model)
+            except ValueError as exc:
+                return jsonify({'success': False, 'error': str(exc)}), 400
 
             job_id = str(uuid.uuid4())
             strategy_label = strategy_profile.get('label') or '通用多选一'
@@ -1814,7 +2040,8 @@ def register_routes(app):
                         'strategy': strategy_profile.get('strategy'),
                         'strategy_label': strategy_label,
                         'holding_horizon': strategy_profile.get('holding_horizon'),
-                    }
+                    },
+                    user_id=user_id,
                 )
             finally:
                 db.close()
@@ -1832,6 +2059,7 @@ def register_routes(app):
                     strategy_profile,
                     override_provider,
                     override_model,
+                    user_id,
                 ),
                 daemon=True
             )
@@ -1852,11 +2080,13 @@ def register_routes(app):
             return jsonify({'success': False, 'error': error_msg}), 500
 
     @app.route('/api/ai/debate/status/<job_id>', methods=['GET'])
+    @require_auth
     def get_debate_job_status(job_id):
-        """查询辩论任务状态"""
+        """查询当前用户的辩论任务状态"""
+        user_id = get_current_user_id()
         db = next(get_db())
         try:
-            job = get_debate_job(db, job_id)
+            job = get_debate_job(db, job_id, user_id=user_id)
         finally:
             db.close()
         if not job:
@@ -1864,15 +2094,17 @@ def register_routes(app):
         return jsonify({'success': True, 'data': _serialize_job(job)})
 
     @app.route('/api/ai/debate/jobs', methods=['GET'])
+    @require_auth
     def list_debate_jobs_api():
-        """获取辩论任务列表（默认轻量摘要，避免10MB级历史详情阻塞前端）"""
+        """获取当前用户的辩论任务列表（轻量摘要）"""
+        user_id = get_current_user_id()
         try:
             status = request.args.get('status')
             limit = int(request.args.get('limit', 50))
             include_details = str(request.args.get('include_details', 'false')).lower() in {'1', 'true', 'yes'}
             db = next(get_db())
             try:
-                jobs = list_debate_jobs(db, status=status, limit=limit)
+                jobs = list_debate_jobs(db, status=status, limit=limit, user_id=user_id)
                 data = [_serialize_job(job, include_details=include_details) for job in jobs]
             finally:
                 db.close()
@@ -1883,16 +2115,18 @@ def register_routes(app):
             return jsonify({'success': False, 'error': error_msg}), 500
 
     @app.route('/api/ai/debate/stop/<job_id>', methods=['POST'])
+    @require_auth
     def stop_debate_job_api(job_id):
-        """终止辩论任务"""
+        """终止当前用户的辩论任务"""
+        user_id = get_current_user_id()
         db = next(get_db())
         try:
-            job = get_debate_job(db, job_id)
+            job = get_debate_job(db, job_id, user_id=user_id)
             if not job:
                 return jsonify({'success': False, 'error': '任务不存在'}), 404
             if job.status in ['completed', 'failed', 'canceled']:
                 return jsonify({'success': False, 'error': '任务已结束，无法终止'}), 400
-            cancel_debate_job(db, job_id)
+            cancel_debate_job(db, job_id, user_id=user_id)
             return jsonify({'success': True})
         except Exception as e:
             error_msg = str(e)
@@ -1902,16 +2136,18 @@ def register_routes(app):
             db.close()
 
     @app.route('/api/ai/debate/delete/<job_id>', methods=['DELETE'])
+    @require_auth
     def delete_debate_job_api(job_id):
-        """删除辩论任务"""
+        """删除当前用户的辩论任务"""
+        user_id = get_current_user_id()
         db = next(get_db())
         try:
-            job = get_debate_job(db, job_id)
+            job = get_debate_job(db, job_id, user_id=user_id)
             if not job:
                 return jsonify({'success': False, 'error': '任务不存在'}), 404
             if job.status in ['queued', 'running']:
                 return jsonify({'success': False, 'error': '任务进行中，无法删除，请先终止'}), 400
-            success = delete_debate_job(db, job_id)
+            success = delete_debate_job(db, job_id, user_id=user_id)
             return jsonify({'success': success})
         except Exception as e:
             error_msg = str(e)
@@ -1921,8 +2157,10 @@ def register_routes(app):
             db.close()
     
     @app.route('/api/ai/debate/<code>', methods=['POST'])
+    @require_auth
     def debate_stock_api(code):
         """多Agent分析+辩论（含记录与最终报告）"""
+        user_id = get_current_user_id()
         db = next(get_db())
         try:
             code_str = str(code).strip()
@@ -1941,7 +2179,7 @@ def register_routes(app):
             # 获取Agent配置
             agents = []
             for agent_id in agent_ids:
-                agent = get_agent(db, agent_id)
+                agent = get_agent(db, agent_id, user_id=user_id)
                 if not agent or not agent.enabled:
                     return jsonify({'success': False, 'error': f'Agent不存在或未启用: {agent_id}'}), 400
                 agents.append(agent)
@@ -1950,7 +2188,14 @@ def register_routes(app):
             print(f"[API] 获取股票数据（辩论）: {code_str}")
             stock_data = get_comprehensive_data_with_indicators(code_str)
             formatted_data = format_for_ai(stock_data)
-            portfolio_context = build_ai_portfolio_context(db, code_str)
+            portfolio_snapshot = build_portfolio_snapshot(db, user_id=user_id)
+            portfolio_context = build_ai_portfolio_context(db, code_str, user_id=user_id)
+            try:
+                regime_snapshot = get_market_regime()
+            except Exception:
+                regime_snapshot = None
+            quant_plan = build_quant_trading_plan(code_str, stock_data, regime_snapshot, portfolio_snapshot)
+            quant_plan_text = format_quant_trading_plan_for_ai(quant_plan)
 
             default_model_map = {
                 'openai': 'gpt-3.5-turbo',
@@ -1962,12 +2207,12 @@ def register_routes(app):
             }
 
             def resolve_agent_config(agent):
-                provider = override_provider or agent.ai_provider or get_config(db, 'default_ai_provider', 'openai')
-                api_key = override_api_key or get_config(db, f'{provider}_api_key')
-                if not api_key:
-                    raise ValueError(f'未配置{provider} API Key（请在设置页本地配置）')
-                model = override_model or agent.model or get_config(db, f'{provider}_model', default_model_map.get(provider, 'gpt-3.5-turbo'))
-                return provider, api_key, model
+                return _resolve_user_ai_config(
+                    override_api_key=override_api_key,
+                    override_provider=override_provider,
+                    override_model=override_model,
+                    agent=agent,
+                )
 
             steps = []
             analysis_memory = {agent.id: [] for agent in agents}
@@ -2046,11 +2291,14 @@ def register_routes(app):
                     steps.append(item)
 
             # 资深操作员记录与最终报告
-            operator_provider = override_provider or get_config(db, 'default_ai_provider', 'openai')
-            operator_api_key = override_api_key or get_config(db, f'{operator_provider}_api_key')
-            if not operator_api_key:
-                return jsonify({'success': False, 'error': f'未配置{operator_provider} API Key（请在设置页本地配置）'}), 400
-            operator_model = override_model or get_config(db, f'{operator_provider}_model', default_model_map.get(operator_provider, 'gpt-3.5-turbo'))
+            try:
+                operator_provider, operator_api_key, operator_model = _resolve_user_ai_config(
+                    override_api_key=override_api_key,
+                    override_provider=override_provider,
+                    override_model=override_model,
+                )
+            except ValueError as exc:
+                return jsonify({'success': False, 'error': str(exc)}), 400
 
             transcript = "\n\n".join([
                 f"[{item['phase']} R{item['round']}] {item['agent_name']}:\n{item['content']}"
@@ -2058,22 +2306,25 @@ def register_routes(app):
             ])
 
             operator_prompt = (
-                "You are a senior trading operator and debate recorder.\n"
-                "Based on the multi-agent analysis and debate transcript, produce a final research report in Markdown.\n"
+                "You are a pragmatic A-share senior trading operator and debate recorder.\n"
+                "Based on the Quantitative Trading Baseline, multi-agent analysis and debate transcript, produce a decisive Chinese Markdown report.\n"
                 "The report must include sections: Overview, Key Points by Agent, Debate Summary, Risks, Final Recommendation.\n"
-                "Provide a clear trading operation suggestion in the Final Recommendation section.\n\n"
+                "Do NOT conclude with vague '观望/不操作': specify concrete conditional low-buy prices, breakout triggers, stop-loss, take-profit, position %, or holding T-trade bounds.\n\n"
+                f"{quant_plan_text}\n\n"
                 f"{portfolio_context}\n\n"
                 f"Transcript:\n{transcript}\n\n"
                 "Please output the report in Chinese."
             )
 
-            report_md = AIService.call_agent(operator_provider, operator_api_key, operator_model, operator_prompt)
+            raw_report_md = AIService.call_agent(operator_provider, operator_api_key, operator_model, operator_prompt)
+            report_md, final_plan = extract_trading_plan_from_report(raw_report_md, quant_plan)
 
             return jsonify({
                 'success': True,
                 'data': {
                     'steps': steps,
                     'report_md': report_md,
+                    'trading_plan': final_plan,
                     'analysis_rounds': analysis_rounds,
                     'debate_rounds': debate_rounds
                 }
@@ -2088,31 +2339,33 @@ def register_routes(app):
     # ==================== AI分析API ====================
     
     @app.route('/api/ai/analyze/<code>', methods=['POST'])
+    @require_auth
     def analyze_stock_api(code):
         """使用Agent分析股票"""
+        user_id = get_current_user_id()
         db = next(get_db())
         try:
             code_str = str(code).strip()
             if not code_str.isdigit() or len(code_str) != 6:
                 return jsonify({'success': False, 'error': '股票代码格式错误'}), 400
             
-            data = request.json
+            data = request.json or {}
             agent_id = data.get('agent_id')
             use_cache = data.get('use_cache', True)
             override_api_key, override_provider, override_model = _extract_ai_overrides(data)
             
             # 获取Agent配置
-            agent = get_agent(db, agent_id)
+            agent = get_agent(db, agent_id, user_id=user_id)
             if not agent or not agent.enabled:
                 return jsonify({'success': False, 'error': 'Agent不存在或未启用'}), 400
 
-            portfolio_context = build_ai_portfolio_context(db, code_str)
+            portfolio_context = build_ai_portfolio_context(db, code_str, user_id=user_id)
             context_hash = hashlib.sha1(portfolio_context.encode('utf-8')).hexdigest()[:8]
             cache_type = f'{agent.type}:{context_hash}'
             
             # 检查缓存
             if use_cache:
-                cached = get_cached_analysis(db, code_str, cache_type, max_age_minutes=30)
+                cached = get_cached_analysis(db, code_str, cache_type, max_age_minutes=30, user_id=user_id)
                 if cached:
                     return jsonify({
                         'success': True,
@@ -2120,19 +2373,28 @@ def register_routes(app):
                         'cached': True
                     })
             
-            # 获取AI配置：支持浏览器本地Key透传（不写数据库）
-            ai_provider = override_provider or agent.ai_provider or get_config(db, 'default_ai_provider', 'openai')
-            api_key_key = f'{ai_provider}_api_key'
-            api_key = override_api_key or get_config(db, api_key_key)
-            if not api_key:
-                return jsonify({'success': False, 'error': f'未配置{ai_provider} API Key（请在设置页本地配置）'}), 400
-
-            model = override_model or agent.model or get_config(db, f'{ai_provider}_model', 'gpt-3.5-turbo')
+            # 获取AI配置：严格使用浏览器本地Key透传（不从服务端数据库读取）
+            try:
+                ai_provider, api_key, model = _resolve_user_ai_config(
+                    override_api_key=override_api_key,
+                    override_provider=override_provider,
+                    override_model=override_model,
+                    agent=agent,
+                )
+            except ValueError as exc:
+                return jsonify({'success': False, 'error': str(exc)}), 400
             
             # 获取股票数据
             print(f"[API] 获取股票数据: {code_str}")
             stock_data = get_comprehensive_data_with_indicators(code_str)
             formatted_data = format_for_ai(stock_data)
+            portfolio_snapshot = build_portfolio_snapshot(db, user_id=user_id)
+            try:
+                regime_snapshot = get_market_regime()
+            except Exception:
+                regime_snapshot = None
+            quant_plan = build_quant_trading_plan(code_str, stock_data, regime_snapshot, portfolio_snapshot)
+            quant_plan_text = format_quant_trading_plan_for_ai(quant_plan)
             
             # 获取当前时间
             current_time = datetime.now()
@@ -2144,6 +2406,8 @@ def register_routes(app):
                 f"{agent.prompt}\n\n{current_time_info}\n\n"
                 f"Stock Data:\n{formatted_data}\n\n"
                 f"{portfolio_context}\n\n"
+                f"{quant_plan_text}\n\n"
+                "Avoid vague '观望/不操作': provide concrete actionable entry/low-buy/breakout/stop-loss/take-profit or holding T-trade prices.\n"
                 "Please provide your analysis in Chinese."
             )
             
@@ -2171,7 +2435,7 @@ def register_routes(app):
                 
                 # 保存缓存
                 if use_cache:
-                    save_analysis_cache(db, code_str, cache_type, analysis_result)
+                    save_analysis_cache(db, code_str, cache_type, analysis_result, user_id=user_id)
                 
                 return jsonify({
                     'success': True,
@@ -2237,8 +2501,10 @@ def register_routes(app):
     # ==================== 策略API ====================
 
     @app.route('/api/strategy/chan/scan', methods=['POST'])
+    @require_auth
     def scan_chan_api():
         """扫描全市场高流动性标的，筛选日线+30m缠论多周期共振买点。"""
+        user_id = get_current_user_id()
         db = SessionLocal()
         try:
             body = request.get_json(silent=True) or {}
@@ -2251,7 +2517,7 @@ def register_routes(app):
             )
             capital_snapshots = result.pop('_capital_snapshots', [])
             save_capital_flow_snapshots(db, capital_snapshots)
-            result['run_id'] = save_chan_run(db, result)
+            result['run_id'] = save_chan_run(db, result, user_id=user_id)
             result['validation_target'] = (
                 '当日14:30后验证'
                 if result['session'] == 'morning'
@@ -2269,29 +2535,33 @@ def register_routes(app):
             db.close()
 
     @app.route('/api/strategy/chan/history', methods=['GET', 'DELETE'])
+    @require_auth
     def chan_history_api():
-        """读取或清空缠论共振策略历史信号。"""
+        """读取或清空当前用户的缠论共振策略历史信号。"""
+        user_id = get_current_user_id()
         db = SessionLocal()
         try:
             if request.method == 'DELETE':
-                deleted = delete_all_signal_runs(db, 'chan')
+                deleted = delete_all_signal_runs(db, 'chan', user_id=user_id)
                 return jsonify({'success': True, 'data': {'deleted': deleted}})
             if request.args.get('validate', 'true').lower() in ('1', 'true', 'yes'):
-                validate_pending_signals(db)
+                validate_pending_signals(db, user_id=user_id)
             limit = max(1, min(int(request.args.get('limit', 10)), 30))
             return jsonify({
                 'success': True,
-                'data': list_signal_runs(db, limit_runs=limit, strategy='chan'),
+                'data': list_signal_runs(db, limit_runs=limit, strategy='chan', user_id=user_id),
             })
         finally:
             db.close()
 
     @app.route('/api/strategy/chan/history/<run_id>', methods=['DELETE'])
+    @require_auth
     def delete_chan_history_api(run_id):
-        """按扫描批次删除缠论策略历史记录。"""
+        """按扫描批次删除当前用户的缠论策略历史记录。"""
+        user_id = get_current_user_id()
         db = SessionLocal()
         try:
-            deleted = delete_signal_run(db, run_id, strategy='chan')
+            deleted = delete_signal_run(db, run_id, strategy='chan', user_id=user_id)
             if not deleted:
                 return jsonify({'success': False, 'error': '历史记录不存在'}), 404
             return jsonify({'success': True, 'data': {'deleted': deleted}})
@@ -2331,8 +2601,10 @@ def register_routes(app):
             return jsonify({'success': False, 'error': f'回测执行失败: {str(exc)}'}), 500
 
     @app.route('/api/strategy/four_lights/scan', methods=['POST'])
+    @require_auth
     def scan_four_lights_api():
         """扫描全市场高流动性股票，返回四灯共振 Top 候选并保存快照。"""
+        user_id = get_current_user_id()
         db = SessionLocal()
         try:
             body = request.get_json(silent=True) or {}
@@ -2345,7 +2617,7 @@ def register_routes(app):
             )
             capital_snapshots = result.pop('_capital_snapshots', [])
             save_capital_flow_snapshots(db, capital_snapshots)
-            result['run_id'] = save_four_lights_run(db, result)
+            result['run_id'] = save_four_lights_run(db, result, user_id=user_id)
             result['validation_target'] = (
                 '当日14:30后验证'
                 if result['session'] == 'morning'
@@ -2363,29 +2635,33 @@ def register_routes(app):
             db.close()
 
     @app.route('/api/strategy/four_lights/history', methods=['GET', 'DELETE'])
+    @require_auth
     def four_lights_history_api():
-        """读取或清空四灯历史信号；到达验证时点时自动记录当前收益。"""
+        """读取或清空当前用户的四灯历史信号；到达验证时点时自动记录当前收益。"""
+        user_id = get_current_user_id()
         db = SessionLocal()
         try:
             if request.method == 'DELETE':
-                deleted = delete_all_signal_runs(db, 'four_lights')
+                deleted = delete_all_signal_runs(db, 'four_lights', user_id=user_id)
                 return jsonify({'success': True, 'data': {'deleted': deleted}})
             if request.args.get('validate', 'true').lower() in ('1', 'true', 'yes'):
-                validate_pending_signals(db)
+                validate_pending_signals(db, user_id=user_id)
             limit = max(1, min(int(request.args.get('limit', 10)), 30))
             return jsonify({
                 'success': True,
-                'data': list_signal_runs(db, limit_runs=limit, strategy='four_lights'),
+                'data': list_signal_runs(db, limit_runs=limit, strategy='four_lights', user_id=user_id),
             })
         finally:
             db.close()
 
     @app.route('/api/strategy/four_lights/history/<run_id>', methods=['DELETE'])
+    @require_auth
     def delete_four_lights_history_api(run_id):
-        """按扫描批次删除四灯信号与验证记录。"""
+        """按扫描批次删除当前用户的四灯信号与验证记录。"""
+        user_id = get_current_user_id()
         db = SessionLocal()
         try:
-            deleted = delete_signal_run(db, run_id, strategy='four_lights')
+            deleted = delete_signal_run(db, run_id, strategy='four_lights', user_id=user_id)
             if not deleted:
                 return jsonify({'success': False, 'error': '历史记录不存在'}), 404
             return jsonify({'success': True, 'data': {'deleted': deleted}})
@@ -2396,14 +2672,16 @@ def register_routes(app):
             db.close()
 
     @app.route('/api/strategy/overnight/scan', methods=['POST'])
+    @require_auth
     def scan_overnight_api():
         """扫描尾盘隔夜超短候选，默认次日卖出并保存验证快照。"""
+        user_id = get_current_user_id()
         db = SessionLocal()
         try:
             body = request.get_json(silent=True) or {}
             top_n = max(2, min(int(body.get('top_n', 5)), 10))
             result = scan_overnight(top_n=top_n)
-            result['run_id'] = save_overnight_run(db, result)
+            result['run_id'] = save_overnight_run(db, result, user_id=user_id)
             result['validation_target'] = '下一交易日开盘后验证'
             return jsonify({'success': True, 'data': result})
         except Exception as exc:
@@ -2412,29 +2690,33 @@ def register_routes(app):
             db.close()
 
     @app.route('/api/strategy/overnight/history', methods=['GET', 'DELETE'])
+    @require_auth
     def overnight_history_api():
-        """读取或清空隔夜策略历史信号。"""
+        """读取或清空当前用户的隔夜策略历史信号。"""
+        user_id = get_current_user_id()
         db = SessionLocal()
         try:
             if request.method == 'DELETE':
-                deleted = delete_all_signal_runs(db, 'overnight')
+                deleted = delete_all_signal_runs(db, 'overnight', user_id=user_id)
                 return jsonify({'success': True, 'data': {'deleted': deleted}})
             if request.args.get('validate', 'true').lower() in ('1', 'true', 'yes'):
-                validate_pending_signals(db)
+                validate_pending_signals(db, user_id=user_id)
             limit = max(1, min(int(request.args.get('limit', 10)), 30))
             return jsonify({
                 'success': True,
-                'data': list_signal_runs(db, limit_runs=limit, strategy='overnight'),
+                'data': list_signal_runs(db, limit_runs=limit, strategy='overnight', user_id=user_id),
             })
         finally:
             db.close()
 
     @app.route('/api/strategy/overnight/history/<run_id>', methods=['DELETE'])
+    @require_auth
     def delete_overnight_history_api(run_id):
-        """按扫描批次删除隔夜信号与验证记录。"""
+        """按扫描批次删除当前用户的隔夜信号与验证记录。"""
+        user_id = get_current_user_id()
         db = SessionLocal()
         try:
-            deleted = delete_signal_run(db, run_id, strategy='overnight')
+            deleted = delete_signal_run(db, run_id, strategy='overnight', user_id=user_id)
             if not deleted:
                 return jsonify({'success': False, 'error': '历史记录不存在'}), 404
             return jsonify({'success': True, 'data': {'deleted': deleted}})

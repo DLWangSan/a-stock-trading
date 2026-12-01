@@ -6,6 +6,7 @@ from datetime import datetime
 
 from flask import jsonify, request
 
+from auth_service import get_current_user_id, require_auth
 from data_fetchers import get_realtime_data
 from models import Position, SessionLocal, Watchlist
 from portfolio_advisor import build_portfolio_advice
@@ -48,15 +49,18 @@ def _validate_position_payload(data, existing=None):
     return code, quantity, available, avg_cost
 
 
-def _sync_positions_to_watchlist(db):
+def _sync_positions_to_watchlist(db, user_id=None):
     """持仓必定出现在自选中；移除持仓时保留自选记录。"""
-    existing_codes = {
-        row[0] for row in db.query(Watchlist.code).all()
-    }
+    wl_query = db.query(Watchlist.code)
+    pos_query = db.query(Position)
+    if user_id is not None:
+        wl_query = wl_query.filter(Watchlist.user_id == user_id)
+        pos_query = pos_query.filter(Position.user_id == user_id)
+    existing_codes = {row[0] for row in wl_query.all()}
     added = 0
-    for position in db.query(Position).all():
+    for position in pos_query.all():
         if position.code not in existing_codes:
-            db.add(Watchlist(code=position.code, name=position.name))
+            db.add(Watchlist(user_id=user_id, code=position.code, name=position.name))
             existing_codes.add(position.code)
             added += 1
     if added:
@@ -66,10 +70,12 @@ def _sync_positions_to_watchlist(db):
 
 def register_portfolio_routes(app):
     @app.route('/api/trading-profile', methods=['GET', 'PUT'])
+    @require_auth
     def trading_profile_api():
+        user_id = get_current_user_id()
         db = SessionLocal()
         try:
-            profile = get_or_create_profile(db)
+            profile = get_or_create_profile(db, user_id=user_id)
             if request.method == 'PUT':
                 data = request.get_json(silent=True) or {}
                 style = data.get('style', profile.style)
@@ -111,11 +117,13 @@ def register_portfolio_routes(app):
             db.close()
 
     @app.route('/api/portfolio', methods=['GET'])
+    @require_auth
     def portfolio_api():
+        user_id = get_current_user_id()
         db = SessionLocal()
         try:
-            _sync_positions_to_watchlist(db)
-            snapshot = build_portfolio_snapshot(db)
+            _sync_positions_to_watchlist(db, user_id=user_id)
+            snapshot = build_portfolio_snapshot(db, user_id=user_id)
             return jsonify({
                 'success': True,
                 'data': {
@@ -128,12 +136,14 @@ def register_portfolio_routes(app):
             db.close()
 
     @app.route('/api/portfolio/positions', methods=['POST'])
+    @require_auth
     def create_position_api():
+        user_id = get_current_user_id()
         db = SessionLocal()
         try:
             data = request.get_json(silent=True) or {}
             code, quantity, available, avg_cost = _validate_position_payload(data)
-            if db.query(Position).filter(Position.code == code).first():
+            if db.query(Position).filter(Position.user_id == user_id, Position.code == code).first():
                 return jsonify({'success': False, 'error': '该股票已在持仓中'}), 409
 
             name = str(data.get('name') or '').strip()
@@ -141,6 +151,7 @@ def register_portfolio_routes(app):
                 realtime = get_realtime_data(code)
                 name = (realtime or {}).get('name') or code
             position = Position(
+                user_id=user_id,
                 code=code,
                 name=name,
                 quantity=quantity,
@@ -155,7 +166,7 @@ def register_portfolio_routes(app):
             db.add(position)
             db.commit()
             db.refresh(position)
-            _sync_positions_to_watchlist(db)
+            _sync_positions_to_watchlist(db, user_id=user_id)
             return jsonify({'success': True, 'data': serialize_position(position)}), 201
         except ValueError as e:
             db.rollback()
@@ -167,10 +178,12 @@ def register_portfolio_routes(app):
             db.close()
 
     @app.route('/api/portfolio/positions/<int:position_id>', methods=['PUT', 'DELETE'])
+    @require_auth
     def position_item_api(position_id):
+        user_id = get_current_user_id()
         db = SessionLocal()
         try:
-            position = db.query(Position).filter(Position.id == position_id).first()
+            position = db.query(Position).filter(Position.id == position_id, Position.user_id == user_id).first()
             if not position:
                 return jsonify({'success': False, 'error': '持仓不存在'}), 404
             if request.method == 'DELETE':
@@ -181,6 +194,7 @@ def register_portfolio_routes(app):
             data = request.get_json(silent=True) or {}
             code, quantity, available, avg_cost = _validate_position_payload(data, position)
             duplicate = db.query(Position).filter(
+                Position.user_id == user_id,
                 Position.code == code,
                 Position.id != position.id,
             ).first()
@@ -200,7 +214,7 @@ def register_portfolio_routes(app):
                     setattr(position, field, float(data[field]) if data[field] not in (None, '') else None)
             db.commit()
             db.refresh(position)
-            _sync_positions_to_watchlist(db)
+            _sync_positions_to_watchlist(db, user_id=user_id)
             return jsonify({'success': True, 'data': serialize_position(position)})
         except ValueError as e:
             db.rollback()
@@ -212,8 +226,10 @@ def register_portfolio_routes(app):
             db.close()
 
     @app.route('/api/portfolio/buy', methods=['POST'])
+    @require_auth
     def buy_position_api():
         """买入/加仓：整手买入，自动扣减现金、摊薄成本并执行T+1锁仓（不增加今日可卖）。"""
+        user_id = get_current_user_id()
         db = SessionLocal()
         try:
             data = request.get_json(silent=True) or {}
@@ -226,6 +242,7 @@ def register_portfolio_routes(app):
                 target_price=float(data['target_price']) if data.get('target_price') not in (None, '') else None,
                 stop_loss_price=float(data['stop_loss_price']) if data.get('stop_loss_price') not in (None, '') else None,
                 thesis=str(data.get('thesis') or ''),
+                user_id=user_id,
             )
             return jsonify({'success': True, 'data': result})
         except ValueError as e:
@@ -238,17 +255,19 @@ def register_portfolio_routes(app):
             db.close()
 
     @app.route('/api/portfolio/positions/<int:position_id>/sell', methods=['POST'])
+    @require_auth
     def sell_position_api(position_id):
         """卖出持仓：万7.5综合费用（含印花税与佣金）、最低5元；回笼现金；成本价对剩余股数不变。"""
+        user_id = get_current_user_id()
         db = SessionLocal()
         try:
-            position = db.query(Position).filter(Position.id == position_id).first()
+            position = db.query(Position).filter(Position.id == position_id, Position.user_id == user_id).first()
             if not position:
                 return jsonify({'success': False, 'error': '持仓不存在'}), 404
             data = request.get_json(silent=True) or {}
             quantity = int(data.get('quantity') or 0)
             price = float(data.get('price') or 0)
-            result = apply_sell_trade(db, position, quantity, price)
+            result = apply_sell_trade(db, position, quantity, price, user_id=user_id)
             return jsonify({'success': True, 'data': result})
         except ValueError as e:
             db.rollback()
@@ -260,11 +279,13 @@ def register_portfolio_routes(app):
             db.close()
 
     @app.route('/api/portfolio/advice', methods=['GET'])
+    @require_auth
     def get_portfolio_advice_api():
         """实时生成每只持仓的确定性回本测算、做T区间与移动止盈建议。"""
+        user_id = get_current_user_id()
         db = SessionLocal()
         try:
-            advice = build_portfolio_advice(db)
+            advice = build_portfolio_advice(db, user_id=user_id)
             return jsonify({'success': True, 'data': advice})
         except Exception as e:
             return jsonify({'success': False, 'error': f'持仓诊断计算失败: {str(e)}'}), 500

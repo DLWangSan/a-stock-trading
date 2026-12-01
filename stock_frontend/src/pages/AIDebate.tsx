@@ -60,6 +60,7 @@ export default function AIDebate() {
   const steps = useMemo(() => data?.steps || [], [data]);
   const reportMd = data?.report_md || '';
   const status = data?.status || (starting ? 'queued' : 'queued');
+  const tradingPlan = data?.meta?.trading_plan;
 
   const groupedSteps = useMemo(() => {
     const map = new Map<number, { agent_id: number; agent_name: string; items: DebateStep[] }>();
@@ -346,6 +347,89 @@ export default function AIDebate() {
           </div>
         )}
       </div>
+
+      {/* 可执行交易计划卡片 */}
+      {!isMultiSelect && tradingPlan && (
+        <div className="bg-white dark:bg-gray-800 rounded-lg shadow p-6 border-l-4 border-blue-600">
+          <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-lg font-semibold text-gray-900 dark:text-white">可执行交易计划</h2>
+              <span
+                className={`px-3 py-1 text-xs font-semibold rounded-full ${
+                  tradingPlan.action_code === 'CAUTIOUS_AVOID'
+                    ? 'bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300'
+                    : tradingPlan.action_code === 'BUY_BATCH_NOW'
+                    ? 'bg-green-100 text-green-700 dark:bg-green-900/40 dark:text-green-300'
+                    : tradingPlan.is_holding
+                    ? 'bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300'
+                    : 'bg-blue-100 text-blue-700 dark:bg-blue-900/40 dark:text-blue-300'
+                }`}
+              >
+                {tradingPlan.action_label}
+              </span>
+              <span className="text-xs px-2 py-0.5 rounded bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-300">
+                {tradingPlan.source === 'ai_calibrated' ? 'AI+量化双校准' : '量化结构基线'}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => navigate('/portfolio')}
+              className="px-3 py-1.5 text-xs bg-indigo-600 text-white rounded-lg hover:bg-indigo-700"
+            >
+              前往持仓/交易记录执行
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3 mb-4">
+            <div className="rounded-lg bg-gray-50 dark:bg-gray-900 p-3">
+              <div className="text-xs text-gray-500">低吸买入区间</div>
+              <div className="text-sm font-bold text-blue-600 dark:text-blue-400 mt-1">
+                ¥{formatNumber(tradingPlan.pullback_buy_low)} ~ {formatNumber(tradingPlan.pullback_buy_high)}
+              </div>
+            </div>
+            <div className="rounded-lg bg-gray-50 dark:bg-gray-900 p-3">
+              <div className="text-xs text-gray-500">右侧突破触发</div>
+              <div className="text-sm font-bold text-purple-600 dark:text-purple-400 mt-1">
+                ¥{formatNumber(tradingPlan.breakout_trigger)}
+              </div>
+            </div>
+            <div className="rounded-lg bg-gray-50 dark:bg-gray-900 p-3">
+              <div className="text-xs text-gray-500">严格止损线</div>
+              <div className="text-sm font-bold text-red-600 dark:text-red-400 mt-1">
+                ¥{formatNumber(tradingPlan.stop_loss)}
+              </div>
+            </div>
+            <div className="rounded-lg bg-gray-50 dark:bg-gray-900 p-3">
+              <div className="text-xs text-gray-500">第一 / 第二目标</div>
+              <div className="text-sm font-bold text-green-600 dark:text-green-400 mt-1">
+                ¥{formatNumber(tradingPlan.take_profit_1)} / {formatNumber(tradingPlan.take_profit_2)}
+              </div>
+            </div>
+            <div className="rounded-lg bg-gray-50 dark:bg-gray-900 p-3">
+              <div className="text-xs text-gray-500">建议仓位 / 盈亏比</div>
+              <div className="text-sm font-bold text-gray-900 dark:text-white mt-1">
+                {tradingPlan.suggested_position_pct}% ({tradingPlan.suggested_lots}手) · R:R {tradingPlan.risk_reward_ratio}
+              </div>
+            </div>
+            <div className="rounded-lg bg-gray-50 dark:bg-gray-900 p-3">
+              <div className="text-xs text-gray-500">{tradingPlan.is_holding ? '持仓做T区间' : '缠论/情绪状态'}</div>
+              <div className="text-sm font-bold text-gray-900 dark:text-white mt-1">
+                {tradingPlan.is_holding && tradingPlan.t_trade_buy && tradingPlan.t_trade_sell
+                  ? `吸 ${formatNumber(tradingPlan.t_trade_buy)} / 抛 ${formatNumber(tradingPlan.t_trade_sell)}`
+                  : `日:${tradingPlan.chan_daily_signal} · ${tradingPlan.regime_label}`}
+              </div>
+            </div>
+          </div>
+
+          <div className="text-xs text-gray-700 dark:text-gray-300 space-y-1 bg-blue-50/70 dark:bg-blue-900/20 rounded-lg p-3">
+            <div><span className="font-semibold">触发与执行条件：</span>{tradingPlan.trigger_condition}</div>
+            <div><span className="font-semibold">失效与风控：</span>{tradingPlan.invalidation_condition}</div>
+            {tradingPlan.reason && (
+              <div><span className="font-semibold">核心依据：</span>{tradingPlan.reason}</div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* 最终报告 */}
       <div className="bg-white dark:bg-gray-800 rounded-lg shadow p-6">

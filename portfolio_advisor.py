@@ -679,9 +679,10 @@ def build_portfolio_advice(
     db,
     preloaded_bundles: Optional[Dict[str, Dict[str, Any]]] = None,
     regime: Optional[Dict[str, Any]] = None,
+    user_id: Optional[int] = None,
 ) -> Dict[str, Any]:
     """构建完整持仓组合的回本路线图与利润最大化诊断报告。"""
-    snapshot = build_portfolio_snapshot(db)
+    snapshot = build_portfolio_snapshot(db, user_id=user_id)
     profile_data = serialize_profile(snapshot['profile'])
     summary = snapshot['summary']
     positions = snapshot['positions']

@@ -58,6 +58,7 @@ dmypy.json
 .env
 .env.local
 .env.*.local
+.auth_secret
 
 # Database
 *.db

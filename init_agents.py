@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """初始化默认Agent配置"""
 
-from models import SessionLocal, Agent
+from models import SessionLocal, Agent, User
 from db import get_agents, create_agent
 
 # 默认Agent配置（基于TradingAgents论文，使用英文提示词以提高理解准确性）
@@ -228,11 +228,17 @@ Please output your analysis in Chinese.''',
     }
 ]
 
-def init_default_agents():
-    """初始化默认Agent"""
-    db = SessionLocal()
+def init_default_agents(db=None, user_id=None):
+    """初始化默认Agent（支持按 user_id 为指定用户初始化）。"""
+    own_session = db is None
+    if own_session:
+        db = SessionLocal()
     try:
-        existing_agents = get_agents(db, enabled_only=False)
+        # 已有用户体系且启动时未传 user_id，不再向公共池写入无归属 Agent
+        if user_id is None and db.query(User).count() > 0:
+            return
+
+        existing_agents = get_agents(db, enabled_only=False, user_id=user_id)
         existing_names = {agent.name for agent in existing_agents}
 
         print("[初始化] 开始检查并创建默认Agent...")
@@ -249,7 +255,8 @@ def init_default_agents():
                 ai_provider=None,  # 默认不设置，使用全局配置
                 model=None,
                 enabled=True,
-                sort_order=agent_config['sort_order']
+                sort_order=agent_config['sort_order'],
+                user_id=user_id,
             )
             created_count += 1
             print(f"[初始化] 创建Agent: {agent.name} (ID: {agent.id})")
@@ -263,7 +270,8 @@ def init_default_agents():
         import traceback
         traceback.print_exc()
     finally:
-        db.close()
+        if own_session:
+            db.close()
 
 if __name__ == '__main__':
     init_default_agents()

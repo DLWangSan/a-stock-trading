@@ -277,9 +277,10 @@ def build_strategy_decision_prompt(
     return (
         "You are the final decision maker for a strategy-aware A-share multi-select task.\n"
         "Respect the Market Regime Snapshot, strategy holding horizon, Chan Theory structural levels, and exit plan above all.\n"
-        "You may name ONE primary candidate (and optional backup) with clear action stance (可执行买入 / 等待触发 / 仅观察), "
-        "OR explicitly conclude with NO TRADE / 空仓观望 when market regime is 退潮防御 or all candidates fail risk-reward checks.\n"
-        "Be decisive and action-oriented, but never invent missing evidence.\n\n"
+        "You may name ONE primary candidate (and optional backup) with clear action stance (可执行买入 / 挂单低吸 / 右侧突破触发), "
+        "OR recommend 空仓等待条件触发 ONLY when the market regime is extreme panic (跌停潮) and every candidate shows top-divergence/breakdown.\n"
+        "Avoid lazy '观望/不操作' answers: whenever a candidate holds key Chan support, prefer specifying an exact pullback buy zone, "
+        "trial position size (10%-20%), and tight stop-loss instead.\n\n"
         f"{strategy_brief}\n\n"
         f"Candidates:\n{combined_data}\n\n"
         f"{portfolio_context}\n\n"

@@ -1,5 +1,7 @@
 import { Link, useLocation } from 'react-router-dom';
 import type { ReactNode } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
+import { useAuthStore } from '../store/authStore';
 
 interface LayoutProps {
   children: ReactNode;
@@ -7,6 +9,13 @@ interface LayoutProps {
 
 export default function Layout({ children }: LayoutProps) {
   const location = useLocation();
+  const queryClient = useQueryClient();
+  const { user, clearAuth } = useAuthStore();
+
+  const handleLogout = () => {
+    clearAuth();
+    queryClient.clear();
+  };
 
   const navItems = [
     { path: '/', label: '首页' },
@@ -45,6 +54,38 @@ export default function Layout({ children }: LayoutProps) {
                 ))}
               </div>
             </div>
+
+            {user && (
+              <div className="flex items-center gap-3">
+                <span className="hidden md:inline-block text-xs text-gray-600 dark:text-gray-300">
+                  用户：<span className="font-semibold text-gray-900 dark:text-white">{user.display_name || user.username}</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={handleLogout}
+                  className="px-3 py-1 text-xs rounded-md border border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-700"
+                >
+                  退出登录
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* 移动端导航栏 */}
+          <div className="flex sm:hidden overflow-x-auto space-x-4 pb-2">
+            {navItems.map((item) => (
+              <Link
+                key={item.path}
+                to={item.path}
+                className={`whitespace-nowrap px-2 py-1 text-xs font-medium rounded ${
+                  location.pathname === item.path
+                    ? 'bg-blue-50 text-blue-600 dark:bg-blue-900/30 dark:text-blue-300'
+                    : 'text-gray-600 dark:text-gray-400'
+                }`}
+              >
+                {item.label}
+              </Link>
+            ))}
           </div>
         </div>
       </nav>

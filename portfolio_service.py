@@ -67,16 +67,22 @@ def calc_sell_fee(price: float, quantity: int) -> float:
     return round(max(amount * SELL_FEE_RATE, SELL_FEE_MIN), 2)
 
 
-def sync_t1_available_quantities(db, today: Optional[datetime] = None) -> int:
+def _scope_user(query, model, user_id: Optional[int]):
+    if user_id is not None:
+        return query.filter(model.user_id == user_id)
+    return query
+
+
+def sync_t1_available_quantities(db, today: Optional[datetime] = None, user_id: Optional[int] = None) -> int:
     """跨交易日自动执行 T+1 可卖数量解冻（把前一日以前买入的持仓解锁为可卖）。"""
     now = today or datetime.now()
     today_str = now.strftime('%Y-%m-%d')
-    last_sync = get_config(db, 'last_t1_sync_date')
+    last_sync = get_config(db, 'last_t1_sync_date', user_id=user_id)
     if last_sync == today_str:
         return 0
 
     unlocked = 0
-    for pos in db.query(Position).all():
+    for pos in _scope_user(db.query(Position), Position, user_id).all():
         ref_dt = pos.updated_at or pos.created_at
         if last_sync is not None and last_sync < today_str and (ref_dt is None or ref_dt.strftime('%Y-%m-%d') < today_str):
             if pos.available_quantity < pos.quantity:
@@ -87,7 +93,7 @@ def sync_t1_available_quantities(db, today: Optional[datetime] = None) -> int:
                 pos.available_quantity = pos.quantity
                 unlocked += 1
 
-    set_config(db, 'last_t1_sync_date', today_str)
+    set_config(db, 'last_t1_sync_date', today_str, user_id=user_id)
     if unlocked:
         db.commit()
     return unlocked
@@ -102,6 +108,7 @@ def apply_buy_trade(
     target_price: Optional[float] = None,
     stop_loss_price: Optional[float] = None,
     thesis: str = '',
+    user_id: Optional[int] = None,
 ) -> dict:
     """执行买入（遵循A股100股整手与T+1锁仓：当日买入不增加今日可卖数量）。"""
     code = str(code).strip()
@@ -114,8 +121,8 @@ def apply_buy_trade(
     if price <= 0:
         raise ValueError('买入价格必须大于0')
 
-    sync_t1_available_quantities(db)
-    profile = get_or_create_profile(db)
+    sync_t1_available_quantities(db, user_id=user_id)
+    profile = get_or_create_profile(db, user_id=user_id)
     gross = round(price * quantity, 2)
     fee = calc_buy_fee(price, quantity)
     total_cost_cash = round(gross + fee, 2)
@@ -123,13 +130,14 @@ def apply_buy_trade(
     if total_cost_cash > available_cash + 1e-6:
         raise ValueError(f'可用现金不足（需 ¥{total_cost_cash:.2f}，当前可用 ¥{available_cash:.2f}）')
 
-    position = db.query(Position).filter(Position.code == code).first()
+    position = _scope_user(db.query(Position).filter(Position.code == code), Position, user_id).first()
     if position is None:
         resolved_name = (name or '').strip()
         if not resolved_name:
             realtime = get_realtime_data(code)
             resolved_name = (realtime or {}).get('name') or code
         position = Position(
+            user_id=user_id,
             code=code,
             name=resolved_name,
             quantity=quantity,
@@ -154,8 +162,8 @@ def apply_buy_trade(
         if thesis:
             position.thesis = thesis.strip()
 
-    if not db.query(Watchlist).filter(Watchlist.code == code).first():
-        db.add(Watchlist(code=code, name=position.name))
+    if not _scope_user(db.query(Watchlist).filter(Watchlist.code == code), Watchlist, user_id).first():
+        db.add(Watchlist(user_id=user_id, code=code, name=position.name))
 
     profile.available_cash = round(max(0.0, available_cash - total_cost_cash), 2)
     db.commit()
@@ -207,7 +215,7 @@ def validate_sell_quantity(quantity: int, available_quantity: int, total_quantit
     return quantity
 
 
-def apply_sell_trade(db, position: Position, quantity: int, price: float) -> dict:
+def apply_sell_trade(db, position: Position, quantity: int, price: float, user_id: Optional[int] = None) -> dict:
     """
     执行卖出：
     - 扣减总持仓与今日可卖
@@ -224,7 +232,8 @@ def apply_sell_trade(db, position: Position, quantity: int, price: float) -> dic
     if price <= 0:
         raise ValueError('卖出价格必须大于0')
 
-    profile = get_or_create_profile(db)
+    owner_id = user_id if user_id is not None else position.user_id
+    profile = get_or_create_profile(db, user_id=owner_id)
     code = position.code
     name = position.name
     avg_cost = position.avg_cost
@@ -271,11 +280,22 @@ def apply_sell_trade(db, position: Position, quantity: int, price: float) -> dic
     }
 
 
-def get_or_create_profile(db) -> TradingProfile:
-    profile = db.query(TradingProfile).filter(TradingProfile.id == 1).first()
+def get_or_create_profile(db, user_id: Optional[int] = None) -> TradingProfile:
+    if user_id is not None:
+        profile = db.query(TradingProfile).filter(TradingProfile.user_id == user_id).first()
+        if profile:
+            return profile
+        profile = TradingProfile(user_id=user_id)
+        db.add(profile)
+        db.commit()
+        db.refresh(profile)
+        return profile
+    profile = db.query(TradingProfile).filter(TradingProfile.user_id.is_(None)).first()
+    if not profile:
+        profile = db.query(TradingProfile).first()
     if profile:
         return profile
-    profile = TradingProfile(id=1)
+    profile = TradingProfile()
     db.add(profile)
     db.commit()
     db.refresh(profile)
@@ -333,11 +353,11 @@ def serialize_position(position: Position, realtime: Optional[dict] = None) -> d
     }
 
 
-def build_portfolio_snapshot(db) -> dict:
+def build_portfolio_snapshot(db, user_id: Optional[int] = None) -> dict:
     """获取含实时价格、仓位比例和账户汇总的组合快照。"""
-    sync_t1_available_quantities(db)
-    profile = get_or_create_profile(db)
-    positions = db.query(Position).order_by(Position.updated_at.desc()).all()
+    sync_t1_available_quantities(db, user_id=user_id)
+    profile = get_or_create_profile(db, user_id=user_id)
+    positions = _scope_user(db.query(Position), Position, user_id).order_by(Position.updated_at.desc()).all()
     rows = []
     for position in positions:
         try:
@@ -390,9 +410,9 @@ def build_portfolio_snapshot(db) -> dict:
     }
 
 
-def build_ai_portfolio_context(db, code: Optional[str] = None) -> str:
+def build_ai_portfolio_context(db, code: Optional[str] = None, user_id: Optional[int] = None) -> str:
     """生成给 LLM 使用的确定性持仓/风格上下文。"""
-    snapshot = build_portfolio_snapshot(db)
+    snapshot = build_portfolio_snapshot(db, user_id=user_id)
     profile = snapshot['profile']
     profile_data = serialize_profile(profile)
     positions = snapshot['positions']
