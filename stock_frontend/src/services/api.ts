@@ -625,11 +625,14 @@ class StockAPI {
 
     if (!response.ok) {
       let message = response.statusText;
+      if (response.status === 502 || response.status === 504) {
+        message = '网关/代理请求超时(502)，扫描耗时略长或上游行情连接波动，请再试一次';
+      }
       try {
         const body = await response.json();
         message = body?.error?.message || body?.error || body?.message || message;
       } catch {
-        // 非 JSON 错误响应保留 HTTP 状态文本
+        // 非 JSON 错误响应保留 HTTP 状态文本或超时提示
       }
       if (
         response.status === 401 &&

@@ -4,6 +4,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+import time
 from typing import Any, Dict, List, Optional
 
 from chan_engine import analyze_multi_timeframe_chan
@@ -70,12 +71,8 @@ def _preselect_chan(rows: List[Dict[str, Any]], limit: int = 35) -> List[Dict[st
     return candidates[:limit]
 
 
-def _analyze_chan_candidate(
-    candidate: Dict[str, Any],
-    now: datetime,
-    regime: Dict[str, Any],
-    local_history: Optional[List[dict]] = None,
-) -> Dict[str, Any]:
+def _analyze_chan_structure(candidate: Dict[str, Any], now: datetime) -> Dict[str, Any]:
+    """阶段1：仅计算日线+30m缠论结构与量价评分（不阻塞东财资金接口）。"""
     reasons: List[str] = []
     risks: List[str] = []
     details: Dict[str, Any] = {}
@@ -227,43 +224,79 @@ def _analyze_chan_candidate(
     except Exception as exc:
         risks.append(f'缠论计算受限: {str(exc)[:60]}')
 
+    return {
+        **{key: value for key, value in candidate.items() if not key.startswith('_')},
+        'chan_signal': chan_signal,
+        'resonance_type': resonance_type,
+        'risk_reward_ratio': risk_reward_ratio,
+        'checks': checks,
+        'score': score,
+        'details': details,
+        'score_reasons': reasons,
+        'risk_flags': risks,
+    }
+
+
+def _enrich_chan_capital(
+    base_item: Dict[str, Any],
+    now: datetime,
+    regime: Dict[str, Any],
+    local_history: Optional[List[dict]] = None,
+    skip_remote_flow: bool = False,
+) -> Dict[str, Any]:
+    """阶段2：为结构入围候选补充主力资金、市场情绪匹配与最终交易计划。"""
+    reasons = list(base_item.get('score_reasons') or [])
+    risks = list(base_item.get('risk_flags') or [])
+    details = dict(base_item.get('details') or {})
+    checks = dict(base_item.get('checks') or {})
+    score = float(base_item.get('score') or 0.0)
+    chan_signal = base_item.get('chan_signal') or 'NONE'
+    risk_reward_ratio = base_item.get('risk_reward_ratio')
+
     # 3) 主力资金确认（最高 20 分）
     snapshot_records: List[dict] = []
-    try:
-        flow_data = _get_capital_flow(candidate['code'], local_history)
-        flows = flow_data['history']
-        values = [item.get('main_net_inflow') for item in flows if item.get('main_net_inflow') is not None]
-        cumulative = sum(values) if values else None
-        positive_days = sum(1 for v in values if v > 0)
-        today_inflow = _number(flow_data['today'].get('main_net_inflow'))
-        today_ratio = _number(flow_data['today'].get('main_net_ratio'))
+    if skip_remote_flow and not local_history:
+        details['capital_data_source'] = 'skipped_low_rank'
+    else:
+        try:
+            flow_data = (
+                {'history': local_history[:5], 'today': {}, 'source': 'local_history'}
+                if skip_remote_flow and local_history and len(local_history) >= 5
+                else _get_capital_flow(base_item['code'], local_history)
+            )
+            flows = flow_data['history']
+            values = [item.get('main_net_inflow') for item in flows if item.get('main_net_inflow') is not None]
+            cumulative = sum(values) if values else None
+            positive_days = sum(1 for v in values if v > 0)
+            today_inflow = _number(flow_data['today'].get('main_net_inflow'))
+            today_ratio = _number(flow_data['today'].get('main_net_ratio'))
 
-        if cumulative is not None and cumulative > 0 and positive_days >= 2:
-            checks['capital_support'] = True
-            score += 20.0 if positive_days >= 3 else 15.0
-            reasons.append(f"近5日主力净流入{cumulative:.0f}万({positive_days}日为正)")
-        elif today_inflow is not None and today_inflow > 0 and (today_ratio or 0) >= 2.0:
-            checks['capital_support'] = True
-            score += 14.0
-            reasons.append(f"当日主力净流入{today_inflow:.0f}万")
-        else:
-            risks.append('主力资金暂未形成连续流入')
+            if cumulative is not None and cumulative > 0 and positive_days >= 2:
+                checks['capital_support'] = True
+                score += 20.0 if positive_days >= 3 else 15.0
+                reasons.append(f"近5日主力净流入{cumulative:.0f}万({positive_days}日为正)")
+            elif today_inflow is not None and today_inflow > 0 and (today_ratio or 0) >= 2.0:
+                checks['capital_support'] = True
+                score += 14.0
+                reasons.append(f"当日主力净流入{today_inflow:.0f}万")
+            else:
+                risks.append('主力资金暂未形成连续流入')
 
-        details['main_net_inflow_5d_wan'] = round(cumulative, 2) if cumulative is not None else None
-        details['main_inflow_positive_days'] = positive_days
-        details['capital_data_source'] = flow_data['source']
-        snapshot_records = [
-            {
-                'code': candidate['code'],
-                'date': item.get('date'),
-                'main_net_inflow': item.get('main_net_inflow'),
-                'main_net_ratio': item.get('main_net_ratio'),
-                'source': flow_data['source'],
-            }
-            for item in flows
-        ]
-    except Exception as exc:
-        risks.append(f'资金获取异常: {str(exc)[:50]}')
+            details['main_net_inflow_5d_wan'] = round(cumulative, 2) if cumulative is not None else None
+            details['main_inflow_positive_days'] = positive_days
+            details['capital_data_source'] = flow_data['source']
+            snapshot_records = [
+                {
+                    'code': base_item['code'],
+                    'date': item.get('date'),
+                    'main_net_inflow': item.get('main_net_inflow'),
+                    'main_net_ratio': item.get('main_net_ratio'),
+                    'source': flow_data['source'],
+                }
+                for item in flows
+            ]
+        except Exception as exc:
+            risks.append(f'资金获取异常: {str(exc)[:50]}')
 
     # 4) 情绪周期匹配（最高 10 分）
     regime_code = regime.get('regime_code', 'divergence')
@@ -291,7 +324,7 @@ def _analyze_chan_candidate(
     if not checks['no_top_risk'] or regime_code == 'ebb_tide':
         action_stance = '退潮/风险回避'
     elif actionable and chan_signal in {'3B', '2B', '30m_3B', '30m_2B'}:
-        if isinstance(entry_zone, (list, tuple)) and len(entry_zone) == 2 and candidate['current_price'] > entry_zone[1] * 1.01:
+        if isinstance(entry_zone, (list, tuple)) and len(entry_zone) == 2 and base_item['current_price'] > entry_zone[1] * 1.01:
             action_stance = '等待回踩低吸'
         else:
             action_stance = '立即介入'
@@ -309,9 +342,7 @@ def _analyze_chan_candidate(
         details['action_hint'] = action_hint
 
     return {
-        **{key: value for key, value in candidate.items() if not key.startswith('_')},
-        'chan_signal': chan_signal,
-        'resonance_type': resonance_type,
+        **base_item,
         'action_stance': action_stance,
         'entry_zone': entry_zone,
         'action_hint': action_hint,
@@ -330,12 +361,23 @@ def _analyze_chan_candidate(
     }
 
 
+def _analyze_chan_candidate(
+    candidate: Dict[str, Any],
+    now: datetime,
+    regime: Dict[str, Any],
+    local_history: Optional[List[dict]] = None,
+) -> Dict[str, Any]:
+    """单标的完整缠论评估兼容入口。"""
+    base_item = _analyze_chan_structure(candidate, now)
+    return _enrich_chan_capital(base_item, now, regime, local_history=local_history)
+
+
 def scan_chan_strategy(
     session: str = 'auto',
     top_n: int = 5,
     local_capital_flows: Optional[Dict[str, List[dict]]] = None,
 ) -> dict:
-    """扫描全A股高流动性标的，挖掘缠论多周期二买/三买/底背驰结构机会。"""
+    """扫描全A股高流动性标的，两阶段并行计算缠论共振结构与资金确认，避免网关超时。"""
     now = datetime.now()
     resolved_session = ('morning' if now.hour < 12 else 'afternoon') if session == 'auto' else session
     if resolved_session not in {'morning', 'afternoon'}:
@@ -348,17 +390,33 @@ def scan_chan_strategy(
         regime = {}
 
     snapshot = fetch_liquid_a_share_snapshot(pages=4)
-    preselected = _preselect_chan(snapshot, limit=35)
-    with ThreadPoolExecutor(max_workers=min(6, len(preselected) or 1)) as executor:
-        analyzed = list(executor.map(
-            lambda item: _analyze_chan_candidate(
-                item,
-                now,
-                regime,
-                (local_capital_flows or {}).get(item['code']),
-            ),
+    preselected = _preselect_chan(snapshot, limit=30)
+
+    # 阶段1：纯日线+30m缠论与量价并发评估（无东财串口锁等待，耗时约2-4秒）
+    with ThreadPoolExecutor(max_workers=min(10, len(preselected) or 1)) as executor:
+        structured = list(executor.map(
+            lambda item: _analyze_chan_structure(item, now),
             preselected,
         ))
+
+    structured.sort(
+        key=lambda item: (item['checks']['no_top_risk'], item['checks']['chan_structure'], item['score']),
+        reverse=True,
+    )
+
+    # 阶段2：仅对结构入围前15只获取东财资金确认，并设置15秒硬性时间预算，杜绝代理/网关超时502
+    scan_deadline = time.monotonic() + 15.0
+    enrich_limit = min(len(structured), max(top_n * 3, 15))
+    analyzed = [
+        _enrich_chan_capital(
+            item,
+            now,
+            regime,
+            local_history=(local_capital_flows or {}).get(item['code']),
+            skip_remote_flow=(idx >= enrich_limit or time.monotonic() > scan_deadline),
+        )
+        for idx, item in enumerate(structured)
+    ]
 
     capital_snapshots = [
         snap

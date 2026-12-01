@@ -14,13 +14,23 @@ from utils import get_stock_code_format, get_secid
 
 _EM_LOCK = threading.Lock()
 _EM_LAST_TS = 0.0
+_EM_FAIL_STREAK = 0
+_EM_COOLDOWN_UNTIL = 0.0
 
 # ==================== 数据获取函数 ====================
 
 
-def _em_get(url, params=None, referer='https://quote.eastmoney.com', timeout=8, retries=3):
-    """请求东方财富接口并带串行节流与短连接重试，避免云主机并发连接被远端断开。"""
-    global _EM_LAST_TS
+def is_eastmoney_cooling_down() -> bool:
+    """东财接口连续被远端断开后短暂熔断，避免全市场筛选卡死。"""
+    return time.monotonic() < _EM_COOLDOWN_UNTIL
+
+
+def _em_get(url, params=None, referer='https://quote.eastmoney.com', timeout=5, retries=2):
+    """请求东方财富接口并带串行节流、短连接重试与熔断保护，避免云主机并发连接被远端断开。"""
+    global _EM_LAST_TS, _EM_FAIL_STREAK, _EM_COOLDOWN_UNTIL
+    if is_eastmoney_cooling_down():
+        raise ConnectionError('Eastmoney temporarily cooling down after repeated connection drops')
+
     headers = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
         'Referer': referer,
@@ -28,19 +38,27 @@ def _em_get(url, params=None, referer='https://quote.eastmoney.com', timeout=8, 
     }
     last_exc = None
     for attempt in range(retries):
+        if is_eastmoney_cooling_down():
+            raise ConnectionError('Eastmoney temporarily cooling down')
         try:
             with _EM_LOCK:
-                wait = 0.08 - (time.monotonic() - _EM_LAST_TS)
+                wait = 0.06 - (time.monotonic() - _EM_LAST_TS)
                 if wait > 0:
                     time.sleep(wait)
                 resp = requests.get(url, params=params, timeout=timeout, headers=headers)
                 _EM_LAST_TS = time.monotonic()
             if resp.status_code == 200:
+                _EM_FAIL_STREAK = 0
+                _EM_COOLDOWN_UNTIL = 0.0
                 return resp
         except Exception as exc:
             last_exc = exc
+            _EM_FAIL_STREAK += 1
+            if _EM_FAIL_STREAK >= 6:
+                _EM_COOLDOWN_UNTIL = time.monotonic() + 15.0
+                raise exc
             if attempt < retries - 1:
-                time.sleep(0.25 * (attempt + 1))
+                time.sleep(0.15 * (attempt + 1))
     if last_exc:
         raise last_exc
     return None
@@ -694,13 +712,15 @@ def get_money_flow_history(code, days=60):
         try:
             response = None
             for host in ('http://push2his.eastmoney.com', 'http://push2.eastmoney.com'):
+                if is_eastmoney_cooling_down():
+                    break
                 try:
                     response = _em_get(
                         f"{host}/api/qt/stock/fflow/daykline/get",
                         params=params,
                         referer='https://data.eastmoney.com',
-                        timeout=8,
-                        retries=3,
+                        timeout=5,
+                        retries=2,
                     )
                     if response and response.status_code == 200:
                         break

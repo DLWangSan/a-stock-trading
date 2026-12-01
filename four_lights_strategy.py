@@ -12,7 +12,12 @@ from typing import Any, Dict, List, Optional
 import pandas as pd
 import requests
 
-from data_fetchers import get_daily_kline, get_money_flow, get_money_flow_history
+from data_fetchers import (
+    get_daily_kline,
+    get_money_flow,
+    get_money_flow_history,
+    is_eastmoney_cooling_down,
+)
 from market_regime import get_market_regime
 from technical_indicators import (
     align_daily_with_realtime,
@@ -92,7 +97,7 @@ def _get_tushare_capital_flow(code: str) -> List[dict]:
 
 
 def _get_capital_flow(code: str, local_history: Optional[List[dict]] = None) -> dict:
-    """历史资金优先；短时缓存并重试，失败时降级到当日资金。"""
+    """历史资金优先；短时缓存，东财熔断期间快速降级到本地历史/不可用状态。"""
     now_ts = time.time()
     with _FLOW_CACHE_LOCK:
         cached = _FLOW_CACHE.get(code)
@@ -100,12 +105,8 @@ def _get_capital_flow(code: str, local_history: Optional[List[dict]] = None) -> 
             return cached[1]
 
     history = []
-    for attempt in range(2):
+    if not is_eastmoney_cooling_down():
         history = get_money_flow_history(code, days=5) or []
-        if history:
-            break
-        if attempt == 0:
-            time.sleep(0.2)
 
     source = 'history_5d' if history else 'unavailable'
     if not history:
@@ -118,7 +119,7 @@ def _get_capital_flow(code: str, local_history: Optional[List[dict]] = None) -> 
         source = 'local_history'
 
     today = {}
-    if not history:
+    if not history and not is_eastmoney_cooling_down():
         try:
             today = get_money_flow(code) or {}
         except Exception:
