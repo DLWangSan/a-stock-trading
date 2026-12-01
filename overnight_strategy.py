@@ -13,6 +13,7 @@ from four_lights_strategy import (
     fetch_liquid_a_share_snapshot,
 )
 from market_regime import get_market_regime
+from quant_factors import compute_clv, compute_rsrs_series
 from technical_indicators import (
     align_daily_with_realtime,
     calculate_indicators,
@@ -126,6 +127,10 @@ def _analyze_overnight(candidate: Dict[str, Any], now: datetime) -> Dict[str, An
         latest = daily.iloc[-1]
         ma5 = _number(latest.get('MA5'))
         close = candidate['current_price']
+        day_high = _number(latest.get('high')) or close
+        day_low = _number(latest.get('low')) or close
+        clv = compute_clv(day_high, day_low, close)
+        rsrs_latest = compute_rsrs_series(daily, reg_window=18, z_window=120).get('latest') or {}
         avg_volume = compute_historical_avg_volume(historical_daily, window=20)
         projected_volume = (candidate.get('volume') or 0) / _session_progress(now)
         projected_volume_ratio = projected_volume / avg_volume if avg_volume else None
@@ -137,13 +142,16 @@ def _analyze_overnight(candidate: Dict[str, Any], now: datetime) -> Dict[str, An
             and 3.5 <= candidate['turnover_rate'] <= 12.0
         )
         checks['limit_memory'] = bool(memory['has_memory'])
-        checks['above_ma5'] = bool(ma5 and close >= ma5)
+        checks['above_ma5'] = bool(ma5 and ma5 <= close <= ma5 * 1.08)
         checks['volume_active'] = bool(
             projected_volume_ratio is not None and projected_volume_ratio >= 1.0
         )
+        checks['tail_strength'] = bool(clv is None or clv >= 0.58)
 
         details.update({
             'ma5': round(ma5, 3) if ma5 is not None else None,
+            'clv': clv,
+            'rsrs_right': rsrs_latest.get('rsrs_right'),
             'projected_volume_ratio': (
                 round(projected_volume_ratio, 2) if projected_volume_ratio is not None else None
             ),
@@ -166,13 +174,18 @@ def _analyze_overnight(candidate: Dict[str, Any], now: datetime) -> Dict[str, An
         else:
             risks.append('近5日无涨停记忆')
         if checks['above_ma5']:
-            reasons.append('现价站上MA5')
+            reasons.append('站上MA5且未过度透支')
         else:
-            risks.append('现价跌破MA5')
+            risks.append('偏离MA5过远或跌破MA5')
         if checks['volume_active']:
             reasons.append('量能活跃')
         else:
             risks.append('量能偏弱')
+        if clv is not None:
+            if clv >= 0.65:
+                reasons.append(f'尾盘承接强势(CLV={clv:.2f})')
+            elif clv < 0.45:
+                risks.append(f'留有长上影线(CLV={clv:.2f})，谨防次日低开')
     except Exception as exc:
         risks.append(f'技术数据不足: {str(exc)[:60]}')
 

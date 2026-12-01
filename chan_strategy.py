@@ -17,6 +17,7 @@ from four_lights_strategy import (
 )
 from market_regime import get_market_regime
 from overnight_strategy import _has_limit_memory
+from quant_factors import compute_rsrs_series
 from technical_indicators import (
     align_daily_with_realtime,
     calculate_indicators,
@@ -146,11 +147,13 @@ def _analyze_chan_structure(candidate: Dict[str, Any], now: datetime) -> Dict[st
         checks['chan_structure'] = chan_signal in sig_score_map and checks['no_top_risk']
         score += min(45.0, struct_score)
 
-        # 2) A股股性与量价配合（最高 25 分）
+        # 2) A股股性与量价配合 + RSRS阻力支撑择时（最高 25 分）
         latest = daily.iloc[-1]
         close = candidate['current_price']
         ma20 = _number(latest.get('MA20'))
         atr_pct = _number(latest.get('ATR14_PCT'))
+        rsrs_latest = compute_rsrs_series(daily, reg_window=18, z_window=120).get('latest') or {}
+        rsrs_val = rsrs_latest.get('rsrs_right')
         avg_volume = compute_historical_avg_volume(historical_daily, window=20)
         projected_volume = (candidate.get('volume') or 0) / _session_progress(now)
         projected_vol_ratio = projected_volume / avg_volume if avg_volume else None
@@ -179,6 +182,13 @@ def _analyze_chan_structure(candidate: Dict[str, Any], now: datetime) -> Dict[st
             vp_score += 2.0
 
         checks['volume_price'] = vp_score >= 16.0
+        if rsrs_val is not None:
+            if rsrs_val >= 0.4:
+                vp_score = min(25.0, vp_score + 4.0)
+                reasons.append(f"RSRS右偏={rsrs_val:+.2f}(强支撑)")
+            elif rsrs_val <= -0.6:
+                vp_score = max(0.0, vp_score - 5.0)
+                risks.append(f"RSRS右偏={rsrs_val:+.2f}(阻力压制)")
         score += min(25.0, vp_score)
 
         # 止损与盈亏比（用缠论中枢/分型低点自动定止损）

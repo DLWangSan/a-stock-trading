@@ -73,8 +73,11 @@ export default function Strategy() {
   const [overnightScanning, setOvernightScanning] = useState(false);
   const [overnightError, setOvernightError] = useState<string | null>(null);
   const [backtestCodes, setBacktestCodes] = useState('600519,000001,300750');
-  const [backtestStrategy, setBacktestStrategy] = useState<'chan' | 'four_lights'>('chan');
+  const [backtestStrategy, setBacktestStrategy] = useState<'chan' | 'four_lights' | 'overnight' | 'strong_stocks'>('chan');
   const [backtestSignalMode, setBacktestSignalMode] = useState<'2b_3b' | '3b' | '2b' | 'all'>('2b_3b');
+  const [backtestExitTiming, setBacktestExitTiming] = useState<'auto' | 't1_open' | 't1_close' | 't2_open' | 't2_close' | 'trailing'>('trailing');
+  const [backtestDays, setBacktestDays] = useState<90 | 180 | 360>(180);
+  const [backtestUseRsrs, setBacktestUseRsrs] = useState(true);
   const [backtestLoading, setBacktestLoading] = useState(false);
   const [backtestError, setBacktestError] = useState<string | null>(null);
   const [backtestResult, setBacktestResult] = useState<BacktestResult | null>(null);
@@ -199,6 +202,17 @@ export default function Strategy() {
     }
   };
 
+  const handleSelectBacktestStrategy = (nextStrategy: 'chan' | 'four_lights' | 'overnight' | 'strong_stocks') => {
+    setBacktestStrategy(nextStrategy);
+    if (nextStrategy === 'overnight') {
+      setBacktestExitTiming('t1_open');
+    } else if (nextStrategy === 'strong_stocks') {
+      setBacktestExitTiming('t1_close');
+    } else {
+      setBacktestExitTiming('trailing');
+    }
+  };
+
   const handleRunBacktest = async () => {
     const codes = backtestCodes
       .split(/[,，\s]+/)
@@ -214,10 +228,12 @@ export default function Strategy() {
       const res = await stockAPI.runBacktest({
         codes,
         strategy: backtestStrategy,
-        days: 180,
+        days: backtestDays,
         take_profit_pct: 18,
         max_hold_days: 20,
         signal_mode: backtestStrategy === 'chan' ? backtestSignalMode : undefined,
+        exit_timing: backtestExitTiming,
+        use_rsrs_filter: backtestUseRsrs,
       });
       setBacktestResult(res);
     } catch (e) {
@@ -938,7 +954,18 @@ export default function Strategy() {
           {selectedCodes.length > 0 && (
             <button
               type="button"
-              onClick={() => setBacktestCodes(selectedCodes.join(','))}
+              onClick={() => {
+                setBacktestCodes(selectedCodes.join(','));
+                const mapped =
+                  activeStrategy === 'strong'
+                    ? 'strong_stocks'
+                    : activeStrategy === 'overnight'
+                      ? 'overnight'
+                      : activeStrategy === 'four_lights'
+                        ? 'four_lights'
+                        : 'chan';
+                handleSelectBacktestStrategy(mapped);
+              }}
               className="rounded border border-emerald-300 px-3 py-1 text-xs text-emerald-700 dark:border-emerald-700 dark:text-emerald-300"
             >
               填入已勾选股票 ({selectedCodes.length})
@@ -955,11 +982,13 @@ export default function Strategy() {
           />
           <select
             value={backtestStrategy}
-            onChange={(e) => setBacktestStrategy(e.target.value as 'chan' | 'four_lights')}
+            onChange={(e) => handleSelectBacktestStrategy(e.target.value as 'chan' | 'four_lights' | 'overnight' | 'strong_stocks')}
             className="rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm dark:border-gray-600 dark:bg-gray-700"
           >
             <option value="chan">缠论二买/三买策略</option>
             <option value="four_lights">四灯共振策略</option>
+            <option value="overnight">尾盘隔夜超短（买尾盘）</option>
+            <option value="strong_stocks">强势股接力/首阴（近5日涨停基因）</option>
           </select>
           {backtestStrategy === 'chan' && (
             <select
@@ -973,19 +1002,59 @@ export default function Strategy() {
               <option value="all">全部 (含1B抄底)</option>
             </select>
           )}
+          <select
+            value={backtestExitTiming}
+            onChange={(e) => setBacktestExitTiming(e.target.value as typeof backtestExitTiming)}
+            className="rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm dark:border-gray-600 dark:bg-gray-700"
+            title="选择回测卖出时机"
+          >
+            {(backtestStrategy === 'overnight' || backtestStrategy === 'strong_stocks') && (
+              <>
+                <option value="t1_open">第二天开盘价卖出 (T+1 开盘)</option>
+                <option value="t1_close">第二天收盘价卖出 (T+1 收盘)</option>
+                <option value="t2_open">第三天开盘价卖出 (T+2 开盘)</option>
+                <option value="t2_close">第三天收盘价卖出 (T+2 收盘)</option>
+              </>
+            )}
+            <option value="trailing">结构追踪 / 移动止盈持有</option>
+            {backtestStrategy !== 'overnight' && backtestStrategy !== 'strong_stocks' && (
+              <>
+                <option value="t1_open">第二天开盘卖出 (隔夜测试)</option>
+                <option value="t2_close">第三天收盘卖出 (超短测试)</option>
+              </>
+            )}
+          </select>
+          <select
+            value={backtestDays}
+            onChange={(e) => setBacktestDays(Number(e.target.value) as 90 | 180 | 360)}
+            className="rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm dark:border-gray-600 dark:bg-gray-700"
+          >
+            <option value={90}>近90日</option>
+            <option value={180}>近180日</option>
+            <option value={360}>近360日</option>
+          </select>
+          <label className="inline-flex items-center gap-1.5 text-xs text-gray-600 dark:text-gray-300 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={backtestUseRsrs}
+              onChange={(e) => setBacktestUseRsrs(e.target.checked)}
+              className="rounded"
+            />
+            <span>RSRS择时过滤</span>
+          </label>
           <button
             type="button"
             onClick={() => void handleRunBacktest()}
             disabled={backtestLoading}
             className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
           >
-            {backtestLoading ? '回测中...' : '运行180日回测'}
+            {backtestLoading ? '回测中...' : `运行${backtestDays}日回测`}
           </button>
         </div>
         {backtestError && <div className="mt-3 text-sm text-red-600">{backtestError}</div>}
         {backtestResult && (
           <div className="mt-4 space-y-3">
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-6">
               <div className="rounded-lg bg-gray-50 p-3 dark:bg-gray-900">
                 <div className="text-xs text-gray-500">交易笔数</div>
                 <div className="text-lg font-bold">{backtestResult.summary.total_trades}</div>
@@ -997,6 +1066,13 @@ export default function Strategy() {
               <div className="rounded-lg bg-gray-50 p-3 dark:bg-gray-900">
                 <div className="text-xs text-gray-500">单笔均益</div>
                 <div className="text-lg font-bold">{backtestResult.summary.avg_trade_return_pct}%</div>
+              </div>
+              <div className="rounded-lg bg-gray-50 p-3 dark:bg-gray-900">
+                <div className="text-xs text-gray-500">次日开盘均溢价</div>
+                <div className={`text-lg font-bold ${(backtestResult.summary.avg_next_open_pct ?? 0) >= 0 ? 'text-red-600' : 'text-green-600'}`}>
+                  {(backtestResult.summary.avg_next_open_pct ?? 0) >= 0 ? '+' : ''}
+                  {backtestResult.summary.avg_next_open_pct ?? 0}%
+                </div>
               </div>
               <div className="rounded-lg bg-gray-50 p-3 dark:bg-gray-900">
                 <div className="text-xs text-gray-500">盈亏比</div>

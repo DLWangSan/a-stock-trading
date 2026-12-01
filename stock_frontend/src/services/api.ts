@@ -418,6 +418,7 @@ export interface BacktestResult {
     win_rate_pct: number;
     avg_trade_return_pct: number;
     profit_factor: number;
+    avg_next_open_pct?: number;
     avg_portfolio_return_pct: number;
     worst_stock_drawdown_pct: number;
   };
@@ -426,6 +427,7 @@ export interface BacktestResult {
     win_rate_pct: number;
     avg_return_pct: number;
     profit_factor: number;
+    avg_next_open_pct?: number;
   }>;
   recommendation?: string;
   per_stock: Array<{
@@ -1033,12 +1035,14 @@ class StockAPI {
 
   async runBacktest(payload: {
     codes: string[];
-    strategy: 'chan' | 'four_lights';
+    strategy: 'chan' | 'four_lights' | 'overnight' | 'strong_stocks';
     days?: number;
     stop_loss_pct?: number;
     take_profit_pct?: number;
     max_hold_days?: number;
     signal_mode?: '2b_3b' | '3b' | '2b' | 'all';
+    exit_timing?: 'auto' | 't1_open' | 't1_close' | 't2_open' | 't2_close' | 'trailing';
+    use_rsrs_filter?: boolean;
   }): Promise<BacktestResult> {
     const data = await this.request<{ success: boolean; data: BacktestResult }>('/api/strategy/backtest', {
       method: 'POST',

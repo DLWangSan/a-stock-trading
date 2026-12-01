@@ -9,6 +9,7 @@ import time
 from typing import Any, Dict, List, Optional
 
 from data_fetchers import get_daily_kline, get_realtime_data
+from quant_factors import compute_rsrs_series
 
 
 _REGIME_CACHE: Dict[str, Any] = {'ts': 0.0, 'data': None}
@@ -47,6 +48,7 @@ def get_market_regime(force_refresh: bool = False) -> Dict[str, Any]:
     index_changes: List[float] = []
     above_ma20_count = 0
 
+    index_rsrs = None
     for name, code in index_specs:
         item: Dict[str, Any] = {
             'name': name,
@@ -63,7 +65,9 @@ def get_market_regime(force_refresh: bool = False) -> Dict[str, Any]:
             item['change_percent'] = round(change, 2) if change is not None else None
             if change is not None:
                 index_changes.append(change)
-            daily = get_daily_kline(code, count=30)
+            daily = get_daily_kline(code, count=180 if code == 'sh000001' else 30)
+            if code == 'sh000001' and daily is not None and len(daily) >= 30:
+                index_rsrs = compute_rsrs_series(daily, reg_window=18, z_window=120).get('latest')
             if daily is not None and len(daily) >= 20 and price is not None:
                 ma20 = float(daily['close'].tail(20).mean())
                 item['ma20'] = round(ma20, 2)
@@ -196,6 +200,7 @@ def get_market_regime(force_refresh: bool = False) -> Dict[str, Any]:
         'suggested_max_position_pct': suggested_max_position_pct,
         'allow_aggressive_relay': allow_aggressive_relay,
         'indices': indices,
+        'index_rsrs': index_rsrs,
         'avg_index_change_pct': round(avg_index_change, 2),
         'above_ma20_index_count': above_ma20_count,
         'breadth': {
@@ -267,6 +272,11 @@ def format_market_regime_for_ai(regime: Optional[Dict[str, Any]] = None) -> str:
         f"建议总仓位上限={data.get('suggested_max_position_pct')}%, "
         f"允许激进接力={'是' if data.get('allow_aggressive_relay') else '否'}"
     )
+    ir = data.get('index_rsrs') or {}
+    if ir.get('available'):
+        lines.append(
+            f"- 大盘 RSRS 阻力支撑强度(上证): 右偏分={ir.get('rsrs_right')} (β={ir.get('beta')}, R²={ir.get('r2')}) -> {ir.get('label')}"
+        )
     lines.append(f"- 周期交易指导: {data.get('advice')}")
     lines.append('- 约束：仅基于上述客观数据推理，缺失指标明确标注缺失，禁止编造竞价/盘口数据。')
     return '\n'.join(lines)

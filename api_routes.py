@@ -2585,6 +2585,8 @@ def register_routes(app):
             take_profit_pct = max(2.0, min(float(body.get('take_profit_pct', 18.0)), 50.0))
             max_hold_days = max(2, min(int(body.get('max_hold_days', 20)), 45))
             signal_mode = str(body.get('signal_mode') or '2b_3b')
+            exit_timing = str(body.get('exit_timing') or 'auto')
+            use_rsrs_filter = bool(body.get('use_rsrs_filter', True))
             result = run_strategy_backtest(
                 codes=codes,
                 strategy=strategy,
@@ -2593,6 +2595,8 @@ def register_routes(app):
                 take_profit_pct=take_profit_pct,
                 max_hold_days=max_hold_days,
                 signal_mode=signal_mode,
+                exit_timing=exit_timing,
+                use_rsrs_filter=use_rsrs_filter,
             )
             return jsonify({'success': True, 'data': result})
         except ValueError as exc:
