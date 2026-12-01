@@ -587,7 +587,7 @@ export default function PortfolioPage() {
                         </span>
                         {advice.chan && (
                           <span className="rounded bg-white/80 px-2 py-0.5 font-medium text-gray-700 dark:bg-gray-800 dark:text-gray-200">
-                            日线 {advice.chan.daily_signal} · 30m {advice.chan.min30_signal}
+                            {advice.chan.structure_summary || `日线 ${advice.chan.daily_signal} · 30m ${advice.chan.min30_signal}`}
                           </span>
                         )}
                         {advice.status === 'loss' && advice.required_gain_pct != null && (
@@ -609,6 +609,28 @@ export default function PortfolioPage() {
                         刷新测算
                       </button>
                     </div>
+                    {advice.stock_diagnosis && (
+                      <div className="mt-2.5 grid gap-2 rounded-lg bg-white/75 p-2.5 text-xs text-gray-700 dark:bg-gray-800/75 dark:text-gray-200 sm:grid-cols-2 lg:grid-cols-4">
+                        <div>
+                          <span className="text-gray-400">趋势与均线：</span>
+                          <span className="font-medium">{advice.stock_diagnosis.trend_label}</span>
+                        </div>
+                        <div>
+                          <span className="text-gray-400">动能与量能：</span>
+                          <span className="font-medium">{advice.stock_diagnosis.momentum_label}</span>
+                        </div>
+                        <div>
+                          <span className="text-gray-400">主力资金：</span>
+                          <span className="font-medium">{advice.stock_diagnosis.capital_label}</span>
+                        </div>
+                        <div>
+                          <span className="text-gray-400">关键位置：</span>
+                          <span className="font-medium">
+                            {advice.stock_diagnosis.support_detail || `支¥${lv.support ?? '--'}`} / {advice.stock_diagnosis.resistance_detail || `阻¥${lv.resistance ?? '--'}`}
+                          </span>
+                        </div>
+                      </div>
+                    )}
                     <div className="mt-2 text-sm font-semibold text-gray-900 dark:text-white">
                       {advice.headline_instruction}
                     </div>

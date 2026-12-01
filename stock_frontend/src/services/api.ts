@@ -327,7 +327,9 @@ export interface PortfolioAdviceItem {
     ma20?: number | null;
     atr14_pct?: number | null;
     support?: number | null;
+    support_source?: string;
     resistance?: number | null;
+    resistance_source?: string;
     trailing_stop?: number | null;
     take_profit_target?: number | null;
     min30_zs_zd?: number | null;
@@ -336,10 +338,28 @@ export interface PortfolioAdviceItem {
   chan?: {
     daily_signal: string;
     min30_signal: string;
+    daily_position?: string;
+    min30_position?: string;
+    structure_summary?: string;
     resonance_type: string;
   };
   capital_flow?: {
     today_main_net_wan?: number | null;
+    flow_5d_sum_wan?: number | null;
+    flow_5d_pos_days?: number | null;
+    capital_label?: string;
+  };
+  stock_diagnosis?: {
+    trend_stage?: string;
+    trend_label?: string;
+    momentum_label?: string;
+    capital_label?: string;
+    structure_summary?: string;
+    vol_ratio?: number | null;
+    rsi14?: number | null;
+    macd_state?: string;
+    support_detail?: string;
+    resistance_detail?: string;
   };
   t_trade_plan?: {
     enabled: boolean;

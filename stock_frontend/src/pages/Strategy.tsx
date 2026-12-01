@@ -161,6 +161,27 @@ export default function Strategy() {
     );
   };
 
+  const activeStocksCodes: string[] = (
+    activeStrategy === 'chan'
+      ? chanData?.stocks.map((s) => s.code)
+      : activeStrategy === 'strong'
+        ? data?.stocks.map((s) => s.code)
+        : activeStrategy === 'four_lights'
+          ? fourLightsData?.stocks.map((s) => s.code)
+          : overnightData?.stocks.map((s) => s.code)
+  ) || [];
+
+  const allSelected =
+    activeStocksCodes.length > 0 && activeStocksCodes.every((code) => selectedCodes.includes(code));
+
+  const handleSelectAll = () => {
+    setSelectedCodes(activeStocksCodes);
+  };
+
+  const handleClearSelection = () => {
+    setSelectedCodes([]);
+  };
+
   const handleScanChan = async () => {
     setChanScanning(true);
     setChanError(null);
@@ -619,7 +640,30 @@ export default function Strategy() {
                 ? '四灯共振建议'
                 : '尾盘隔夜建议'}
         </h2>
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+          {activeStocksCodes.length > 0 && (
+            <div className="flex items-center gap-2 rounded-lg border border-gray-200 bg-white px-2.5 py-1.5 text-xs dark:border-gray-700 dark:bg-gray-800">
+              <span className="text-gray-500 dark:text-gray-400">
+                已选 {selectedCodes.length}/{activeStocksCodes.length}
+              </span>
+              <button
+                type="button"
+                onClick={handleSelectAll}
+                disabled={allSelected}
+                className="rounded px-2 py-1 font-medium text-blue-600 hover:bg-blue-50 disabled:opacity-40 dark:text-blue-400 dark:hover:bg-blue-900/30"
+              >
+                全选
+              </button>
+              <button
+                type="button"
+                onClick={handleClearSelection}
+                disabled={selectedCodes.length === 0}
+                className="rounded px-2 py-1 font-medium text-gray-600 hover:bg-gray-100 disabled:opacity-40 dark:text-gray-300 dark:hover:bg-gray-700"
+              >
+                取消全选
+              </button>
+            </div>
+          )}
           {selectedCodes.length >= 2 && (
             <button
               onClick={handleOpenMulti}
@@ -710,7 +754,15 @@ export default function Strategy() {
               <thead className="bg-gray-50 dark:bg-gray-900">
                 <tr>
                   <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
-                    勾选
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={allSelected}
+                        onChange={() => (allSelected ? handleClearSelection() : handleSelectAll())}
+                        className="rounded"
+                      />
+                      <span>全选</span>
+                    </label>
                   </th>
                   <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
                     代码

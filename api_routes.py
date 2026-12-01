@@ -897,17 +897,18 @@ def register_routes(app):
             print(f"[API] 测试连接失败: {error_msg}")
             return jsonify({'success': False, 'error': error_msg}), 500
 
-    def _serialize_job(job):
+    def _serialize_job(job, include_details: bool = True):
         agent_info = {}
         try:
             agent_info = json.loads(job.agent_ids) if job.agent_ids else {}
         except Exception:
             agent_info = {}
         steps = []
-        try:
-            steps = json.loads(job.steps) if job.steps else []
-        except Exception:
-            steps = []
+        if include_details and job.steps:
+            try:
+                steps = json.loads(job.steps)
+            except Exception:
+                steps = []
         return {
             'job_id': job.job_id,
             'code': job.code,
@@ -919,7 +920,8 @@ def register_routes(app):
             'status': job.status,
             'progress': job.progress,
             'steps': steps,
-            'report_md': job.report_md or '',
+            'report_md': (job.report_md or '') if include_details else '',
+            'has_report': bool(job.report_md),
             'error': job.error,
             'created_at': job.created_at.isoformat() if job.created_at else None,
             'updated_at': job.updated_at.isoformat() if job.updated_at else None,
@@ -1480,12 +1482,17 @@ def register_routes(app):
                     money_flow = get_money_flow(pos.code)
                 except Exception:
                     money_flow = None
+                try:
+                    money_flow_history = get_money_flow_history(pos.code, days=5) or []
+                except Exception:
+                    money_flow_history = []
                 return pos, {
                     'realtime': realtime,
                     'daily': daily,
                     'min30': min30,
                     'timeline': timeline,
                     'money_flow': money_flow,
+                    'money_flow_history': money_flow_history,
                 }
 
             preloaded_bundles = {}
@@ -1858,14 +1865,15 @@ def register_routes(app):
 
     @app.route('/api/ai/debate/jobs', methods=['GET'])
     def list_debate_jobs_api():
-        """获取辩论任务列表"""
+        """获取辩论任务列表（默认轻量摘要，避免10MB级历史详情阻塞前端）"""
         try:
             status = request.args.get('status')
             limit = int(request.args.get('limit', 50))
+            include_details = str(request.args.get('include_details', 'false')).lower() in {'1', 'true', 'yes'}
             db = next(get_db())
             try:
                 jobs = list_debate_jobs(db, status=status, limit=limit)
-                data = [_serialize_job(job) for job in jobs]
+                data = [_serialize_job(job, include_details=include_details) for job in jobs]
             finally:
                 db.close()
             return jsonify({'success': True, 'data': data})

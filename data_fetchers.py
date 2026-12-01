@@ -5,17 +5,22 @@
 import requests
 import pandas as pd
 from datetime import datetime, timedelta
+import threading
 import time
 import traceback
 import re
 import json
 from utils import get_stock_code_format, get_secid
 
+_EM_LOCK = threading.Lock()
+_EM_LAST_TS = 0.0
+
 # ==================== 数据获取函数 ====================
 
 
-def _em_get(url, params=None, referer='https://quote.eastmoney.com', timeout=8, retries=2):
-    """请求东方财富接口并带短连接重试，避免云主机环境下RemoteDisconnected。"""
+def _em_get(url, params=None, referer='https://quote.eastmoney.com', timeout=8, retries=3):
+    """请求东方财富接口并带串行节流与短连接重试，避免云主机并发连接被远端断开。"""
+    global _EM_LAST_TS
     headers = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
         'Referer': referer,
@@ -24,13 +29,18 @@ def _em_get(url, params=None, referer='https://quote.eastmoney.com', timeout=8, 
     last_exc = None
     for attempt in range(retries):
         try:
-            resp = requests.get(url, params=params, timeout=timeout, headers=headers)
+            with _EM_LOCK:
+                wait = 0.08 - (time.monotonic() - _EM_LAST_TS)
+                if wait > 0:
+                    time.sleep(wait)
+                resp = requests.get(url, params=params, timeout=timeout, headers=headers)
+                _EM_LAST_TS = time.monotonic()
             if resp.status_code == 200:
                 return resp
         except Exception as exc:
             last_exc = exc
             if attempt < retries - 1:
-                time.sleep(0.15)
+                time.sleep(0.25 * (attempt + 1))
     if last_exc:
         raise last_exc
     return None
@@ -542,12 +552,15 @@ def get_money_flow(code):
         }
         
         try:
-            response = requests.get(url, params=params, timeout=5, headers={
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-                'Referer': 'http://data.eastmoney.com'
-            })
-            
-            if response.status_code == 200:
+            response = _em_get(
+                url,
+                params=params,
+                referer='https://data.eastmoney.com',
+                timeout=5,
+                retries=2,
+            )
+
+            if response and response.status_code == 200:
                 text = response.text
                 
                 # 提取JSON（可能是JSONP格式）
@@ -600,7 +613,7 @@ def get_money_flow(code):
                                         # 金额字段，转换为万元
                                         result[key] = value / 10000
                         
-                        if any(v is not None for v in result.values() if v != code):
+                        if any(v is not None for k, v in result.items() if k != 'code'):
                             print(f"[API] 成功获取资金流向数据（今日）")
                         else:
                             print(f"[API] 未找到资金流向字段")
@@ -609,8 +622,23 @@ def get_money_flow(code):
                 else:
                     print(f"[API] 资金流向API返回数据格式异常")
         except Exception as e:
-            print(f"[API] 获取资金流向失败: {e}")
-            traceback.print_exc()
+            print(f"[API] 获取资金流向失败，尝试分钟资金流兜底: {e}")
+
+        # 云主机环境 push2.eastmoney.com 可能被断开，兜底使用 push2his 分钟资金流最后一条累计值
+        if result['main_net_inflow'] is None:
+            rt_klines = get_money_flow_realtime_kline(code, klt=1, lmt=0)
+            if rt_klines:
+                latest_rt = rt_klines[-1]
+                for key in (
+                    'main_net_inflow',
+                    'super_large_net_inflow',
+                    'large_net_inflow',
+                    'medium_net_inflow',
+                    'small_net_inflow',
+                ):
+                    if latest_rt.get(key) is not None:
+                        result[key] = latest_rt[key]
+                print(f"[API] 使用分钟资金流兜底成功 ({code}: {result['main_net_inflow']})")
         
         return result
     except Exception as e:
@@ -664,12 +692,22 @@ def get_money_flow_history(code, days=60):
         }
         
         try:
-            response = requests.get(url, params=params, timeout=10, headers={
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-                'Referer': 'http://data.eastmoney.com'
-            })
+            response = None
+            for host in ('http://push2his.eastmoney.com', 'http://push2.eastmoney.com'):
+                try:
+                    response = _em_get(
+                        f"{host}/api/qt/stock/fflow/daykline/get",
+                        params=params,
+                        referer='https://data.eastmoney.com',
+                        timeout=8,
+                        retries=3,
+                    )
+                    if response and response.status_code == 200:
+                        break
+                except Exception:
+                    continue
             
-            if response.status_code == 200:
+            if response and response.status_code == 200:
                 text = response.text
                 
                 # 提取JSON（可能是JSONP格式）
@@ -752,12 +790,22 @@ def get_money_flow_realtime_kline(code, klt=1, lmt=0):
         }
         
         try:
-            response = requests.get(url, params=params, timeout=10, headers={
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-                'Referer': 'http://data.eastmoney.com'
-            })
+            response = None
+            for host in ('http://push2his.eastmoney.com', 'http://push2.eastmoney.com'):
+                try:
+                    response = _em_get(
+                        f"{host}/api/qt/stock/fflow/kline/get",
+                        params=params,
+                        referer='https://data.eastmoney.com',
+                        timeout=6,
+                        retries=2,
+                    )
+                    if response and response.status_code == 200:
+                        break
+                except Exception:
+                    continue
             
-            if response.status_code == 200:
+            if response and response.status_code == 200:
                 text = response.text
                 
                 # 提取JSON（可能是JSONP格式）

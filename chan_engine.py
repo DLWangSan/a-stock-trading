@@ -519,14 +519,36 @@ def evaluate_chan_signals(
         if risk > 0:
             risk_reward = round(reward / risk, 2)
 
+    # 动态确定结构支撑/阻力，避免价格跌破ZD时把上方ZD误标为支撑
+    down_lows = sorted({round(b['low'], 2) for b in bis[-6:] if b['direction'] == 'down' and b['low'] < current_price}, reverse=True)
+    up_highs = sorted({round(b['high'], 2) for b in bis[-6:] if b['direction'] == 'up' and b['high'] > current_price})
+    tail_low = round(float(df['low'].tail(20).min()), 2)
+    tail_high = round(float(df['high'].tail(20).max()), 2)
+
+    if latest_zs:
+        zd_r, zg_r = round(latest_zs['zd'], 2), round(latest_zs['zg'], 2)
+        dd_r, gg_r = round(latest_zs['dd'], 2), round(latest_zs['gg'], 2)
+        if position_vs_zs == 'below_zd':
+            resistance_level = zd_r
+            support_level = down_lows[0] if down_lows else (dd_r if dd_r < current_price else tail_low)
+        elif position_vs_zs == 'above_zg':
+            support_level = zg_r
+            resistance_level = up_highs[0] if up_highs else (gg_r if gg_r > current_price else tail_high)
+        else:
+            support_level = zd_r if zd_r < current_price else (down_lows[0] if down_lows else tail_low)
+            resistance_level = zg_r if zg_r > current_price else (up_highs[0] if up_highs else tail_high)
+    else:
+        support_level = down_lows[0] if down_lows else (round(last_bi['low'], 2) if last_bi and last_bi['low'] < current_price else tail_low)
+        resistance_level = up_highs[0] if up_highs else (round(last_bi['high'], 2) if last_bi and last_bi['high'] > current_price else tail_high)
+
     return {
         'primary_signal': primary_signal,
         'signals': signals,
         'signal_strength': round(signal_strength, 1),
         'position_vs_zs': position_vs_zs,
         'bars_since_last_bi': bars_since_end,
-        'support_level': round(latest_zs['zd'], 2) if latest_zs else (round(last_bi['low'], 2) if last_bi else round(last_bar_low, 2)),
-        'resistance_level': round(latest_zs['zg'], 2) if latest_zs else (round(last_bi['high'], 2) if last_bi else round(last_bar_high, 2)),
+        'support_level': support_level,
+        'resistance_level': resistance_level,
         'stop_loss_ref': stop_loss_ref,
         'target_ref': target_ref,
         'entry_zone': entry_zone,
