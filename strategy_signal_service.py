@@ -54,18 +54,34 @@ def save_capital_flow_snapshots(db, snapshots: List[dict]) -> int:
 
 
 def save_strategy_run(db, strategy: str, result: dict, user_id: Optional[int] = None) -> str:
-    """通用策略扫描快照保存，供跨时段验证。"""
+    """通用策略扫描快照保存，供跨时段验证与详细回溯对比。"""
     run_id = str(uuid.uuid4())
+    regime_label = (result.get('market_regime') or {}).get('regime_label')
     for stock in result.get('stocks') or []:
         lights = stock.get('lights') or stock.get('checks') or {}
         light_count = stock.get('light_count')
         if light_count is None:
             light_count = int(stock.get('pass_count') or sum(1 for enabled in lights.values() if enabled))
         details = dict(stock.get('details') or {})
-        if stock.get('sell_plan'):
-            details['sell_plan'] = stock['sell_plan']
-        if stock.get('holding_horizon'):
-            details['holding_horizon'] = stock['holding_horizon']
+        for extra_key in (
+            'sell_plan',
+            'holding_horizon',
+            'score_reasons',
+            'risk_flags',
+            'action_stance',
+            'action_hint',
+            'entry_zone',
+            'change_percent',
+            'turnover_rate',
+            'chan_signal',
+            'resonance_type',
+            'actionable',
+            'recommended',
+        ):
+            if stock.get(extra_key) is not None and extra_key not in details:
+                details[extra_key] = stock[extra_key]
+        if regime_label and 'market_regime_label' not in details:
+            details['market_regime_label'] = regime_label
         db.add(StrategySignal(
             user_id=user_id,
             run_id=run_id,
@@ -209,4 +225,13 @@ def list_signal_runs(db, limit_runs: int = 10, strategy: str = 'four_lights', us
             'validation_return_pct': row.validation_return_pct,
             'validated_at': row.validated_at.isoformat() if row.validated_at else None,
         })
-    return list(grouped.values())[:limit_runs]
+    runs = list(grouped.values())[:limit_runs]
+    for run in runs:
+        validated_items = [s for s in run['stocks'] if s.get('validation_status') == 'validated']
+        rets = [s['validation_return_pct'] for s in validated_items if s.get('validation_return_pct') is not None]
+        v_times = [s['validated_at'] for s in validated_items if s.get('validated_at')]
+        run['validated_count'] = len(validated_items)
+        run['win_count'] = sum(1 for r in rets if r > 0)
+        run['avg_return_pct'] = round(sum(rets) / len(rets), 2) if rets else None
+        run['validated_at'] = max(v_times) if v_times else None
+    return runs

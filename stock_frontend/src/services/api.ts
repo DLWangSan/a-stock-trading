@@ -156,6 +156,10 @@ export interface FourLightsRun {
   session: 'morning' | 'afternoon';
   created_at: string;
   validation_status: 'pending' | 'validated';
+  validated_at?: string | null;
+  validated_count?: number;
+  win_count?: number;
+  avg_return_pct?: number | null;
   stocks: Array<{
     code: string;
     name: string;
@@ -163,6 +167,7 @@ export interface FourLightsRun {
     score: number;
     light_count: number;
     lights: FourLightsCandidate['lights'] | Record<string, boolean>;
+    details?: Record<string, any>;
     validation_status: 'pending' | 'validated';
     validation_price?: number | null;
     validation_return_pct?: number | null;

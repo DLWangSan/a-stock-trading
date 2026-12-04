@@ -1692,6 +1692,40 @@ function OvernightResults({
   );
 }
 
+const SIGNAL_CHECK_LABELS: Record<string, string> = {
+  // 缠论
+  chan_structure: '缠论结构',
+  no_top_risk: '无顶背驰/三卖',
+  volume_price: '量价配合',
+  capital_support: '资金支撑',
+  // 四灯
+  trend: '底线趋势',
+  momentum: '乖离超跌',
+  volume: '缩量企稳',
+  capital: '洗盘/资金',
+  // 尾盘反转
+  gain_band: '急跌洗盘带',
+  liquidity: '流动性',
+  limit_memory: '多头/基因',
+  above_ma5: 'MA60支撑',
+  volume_active: '缩量承接',
+};
+
+function formatDateTime(iso?: string | null): string {
+  if (!iso) return '--';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString('zh-CN', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  });
+}
+
 function SignalHistory({
   history,
   strategy,
@@ -1702,12 +1736,32 @@ function SignalHistory({
   const queryClient = useQueryClient();
   const [deletingRunId, setDeletingRunId] = useState<string | null>(null);
   const [clearing, setClearing] = useState(false);
+  const [expandedRunId, setExpandedRunId] = useState<string | null>(null);
+  const [focusedCode, setFocusedCode] = useState<string | null>(null);
   const queryKey =
     strategy === 'chan'
       ? ['chan-history']
       : strategy === 'four_lights'
         ? ['four-lights-history']
         : ['overnight-history'];
+
+  const summaryStats = (() => {
+    const allStocks = history.flatMap((r) => r.stocks || []);
+    const validated = allStocks.filter(
+      (s) => s.validation_status === 'validated' && s.validation_return_pct != null
+    );
+    const wins = validated.filter((s) => (s.validation_return_pct ?? 0) > 0).length;
+    const avgRet =
+      validated.length > 0
+        ? validated.reduce((acc, s) => acc + (s.validation_return_pct ?? 0), 0) / validated.length
+        : null;
+    return {
+      totalSignals: allStocks.length,
+      validatedCount: validated.length,
+      winRatePct: validated.length > 0 ? Math.round((wins / validated.length) * 1000) / 10 : null,
+      avgReturnPct: avgRet != null ? Math.round(avgRet * 100) / 100 : null,
+    };
+  })();
 
   const handleDelete = async (run: FourLightsRun) => {
     const label = new Date(run.created_at).toLocaleString('zh-CN');
@@ -1721,6 +1775,7 @@ function SignalHistory({
       } else {
         await stockAPI.deleteOvernightHistory(run.run_id);
       }
+      if (expandedRunId === run.run_id) setExpandedRunId(null);
       await queryClient.invalidateQueries({ queryKey });
     } catch (error) {
       window.alert(error instanceof Error ? error.message : '删除历史记录失败');
@@ -1740,6 +1795,7 @@ function SignalHistory({
       } else {
         await stockAPI.clearOvernightHistory();
       }
+      setExpandedRunId(null);
       await queryClient.invalidateQueries({ queryKey });
     } catch (error) {
       window.alert(error instanceof Error ? error.message : '清空历史记录失败');
@@ -1748,11 +1804,42 @@ function SignalHistory({
     }
   };
 
+  const toggleRun = (runId: string, code?: string) => {
+    if (expandedRunId === runId && !code) {
+      setExpandedRunId(null);
+      setFocusedCode(null);
+    } else {
+      setExpandedRunId(runId);
+      setFocusedCode(code || null);
+    }
+  };
+
   if (history.length === 0) return null;
   return (
     <section className="mt-6 text-left">
-      <div className="mb-3 flex items-center justify-between gap-3">
-        <h3 className="text-base font-semibold text-gray-900 dark:text-white">历史信号验证</h3>
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h3 className="text-base font-semibold text-gray-900 dark:text-white">
+            历史信号验证（点击记录可展开当时评分、指标与验证时间点）
+          </h3>
+          <div className="mt-1 flex flex-wrap items-center gap-3 text-xs text-gray-500 dark:text-gray-400">
+            <span>累计记录 {summaryStats.totalSignals} 条 · 已验证 {summaryStats.validatedCount} 条</span>
+            {summaryStats.winRatePct != null && (
+              <span className="font-semibold text-gray-800 dark:text-gray-200">
+                实盘验证胜率：<span className={summaryStats.winRatePct >= 50 ? 'text-red-600' : 'text-green-600'}>{summaryStats.winRatePct}%</span>
+              </span>
+            )}
+            {summaryStats.avgReturnPct != null && (
+              <span className="font-semibold text-gray-800 dark:text-gray-200">
+                验证均益：
+                <span className={summaryStats.avgReturnPct >= 0 ? 'text-red-600' : 'text-green-600'}>
+                  {summaryStats.avgReturnPct >= 0 ? '+' : ''}
+                  {summaryStats.avgReturnPct}%
+                </span>
+              </span>
+            )}
+          </div>
+        </div>
         <button
           type="button"
           onClick={() => void handleClearAll()}
@@ -1762,34 +1849,266 @@ function SignalHistory({
           {clearing ? '清空中...' : '清空全部'}
         </button>
       </div>
-      <div className="space-y-2">
-        {history.slice(0, 8).map((run) => (
-          <div key={run.run_id} className="rounded-lg border border-gray-200 bg-white p-3 text-sm dark:border-gray-700 dark:bg-gray-800">
-            <div className="mb-2 flex items-center justify-between gap-3 text-gray-500">
-              <span>{new Date(run.created_at).toLocaleString('zh-CN')} · {run.session === 'morning' ? '早盘' : '尾盘'}</span>
-              <span className="flex items-center gap-3">
-                <span>{run.validation_status === 'validated' ? '已验证' : '待验证'}</span>
-                <button
-                  type="button"
-                  onClick={() => void handleDelete(run)}
-                  disabled={deletingRunId === run.run_id}
-                  className="rounded border border-red-200 px-2 py-1 text-xs text-red-600 hover:bg-red-50 disabled:opacity-50 dark:border-red-800 dark:hover:bg-red-900/20"
-                >
-                  {deletingRunId === run.run_id ? '删除中...' : '删除'}
-                </button>
-              </span>
+      <div className="space-y-2.5">
+        {history.slice(0, 10).map((run) => {
+          const isExpanded = expandedRunId === run.run_id;
+          const runValidatedAt =
+            run.validated_at ||
+            run.stocks.find((s) => s.validated_at)?.validated_at ||
+            null;
+          const runRets = run.stocks
+            .filter((s) => s.validation_status === 'validated' && s.validation_return_pct != null)
+            .map((s) => s.validation_return_pct as number);
+          const runAvg =
+            run.avg_return_pct != null
+              ? run.avg_return_pct
+              : runRets.length > 0
+                ? Math.round((runRets.reduce((a, b) => a + b, 0) / runRets.length) * 100) / 100
+                : null;
+
+          return (
+            <div
+              key={run.run_id}
+              className={`rounded-lg border bg-white text-sm transition-colors dark:bg-gray-800 ${
+                isExpanded
+                  ? 'border-blue-400 shadow-sm dark:border-blue-600'
+                  : 'border-gray-200 dark:border-gray-700'
+              }`}
+            >
+              <div
+                role="button"
+                tabIndex={0}
+                onClick={() => toggleRun(run.run_id)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    toggleRun(run.run_id);
+                  }
+                }}
+                className="cursor-pointer p-3 hover:bg-gray-50/70 dark:hover:bg-gray-700/40"
+              >
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-3 text-xs text-gray-500 dark:text-gray-400">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-medium text-gray-800 dark:text-gray-200">
+                      扫描：{formatDateTime(run.created_at)}
+                    </span>
+                    <span className="rounded bg-gray-100 px-1.5 py-0.5 dark:bg-gray-700">
+                      {run.session === 'morning' ? '早盘' : '尾盘'}
+                    </span>
+                    {runValidatedAt ? (
+                      <span className="text-emerald-700 dark:text-emerald-300">
+                        验证时间：{formatDateTime(runValidatedAt)}
+                      </span>
+                    ) : (
+                      <span className="text-amber-600 dark:text-amber-400">
+                        待验证（{run.session === 'morning' ? '当日14:30后/次日' : '下一交易日'}自动核算）
+                      </span>
+                    )}
+                    {runAvg != null && (
+                      <span className={`font-semibold ${runAvg >= 0 ? 'text-red-600' : 'text-green-600'}`}>
+                        均益 {runAvg >= 0 ? '+' : ''}
+                        {runAvg}%
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-blue-600 dark:text-blue-400 font-medium">
+                      {isExpanded ? '收起详情 ▲' : '查看详情 ▼'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleDelete(run);
+                      }}
+                      disabled={deletingRunId === run.run_id}
+                      className="rounded border border-red-200 px-2 py-0.5 text-xs text-red-600 hover:bg-red-50 disabled:opacity-50 dark:border-red-800 dark:hover:bg-red-900/20"
+                    >
+                      {deletingRunId === run.run_id ? '删除中...' : '删除'}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap gap-2">
+                  {run.stocks.map((stock) => {
+                    const ret = stock.validation_return_pct;
+                    return (
+                      <button
+                        type="button"
+                        key={stock.code}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleRun(run.run_id, stock.code);
+                        }}
+                        className={`rounded px-2.5 py-1 text-xs transition-colors ${
+                          isExpanded && focusedCode === stock.code
+                            ? 'bg-blue-600 text-white'
+                            : 'bg-gray-100 text-gray-800 hover:bg-blue-50 dark:bg-gray-700 dark:text-gray-200 dark:hover:bg-gray-600'
+                        }`}
+                      >
+                        <span className="font-medium">{stock.name || stock.code}</span>
+                        <span className="mx-1 opacity-75">({Number(stock.score || 0).toFixed(0)}分)</span>
+                        {ret == null ? (
+                          <span className="opacity-70">待验证</span>
+                        ) : (
+                          <span
+                            className={`font-semibold ${
+                              isExpanded && focusedCode === stock.code
+                                ? 'text-white'
+                                : ret >= 0
+                                  ? 'text-red-600 dark:text-red-400'
+                                  : 'text-green-600 dark:text-green-400'
+                            }`}
+                          >
+                            {ret >= 0 ? '+' : ''}
+                            {ret.toFixed(2)}%
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {isExpanded && (
+                <div className="border-t border-gray-200 bg-gray-50/60 p-4 dark:border-gray-700 dark:bg-gray-900/50">
+                  <div className="grid gap-3 md:grid-cols-2">
+                    {run.stocks.map((stock) => {
+                      const d = stock.details || {};
+                      const lightsEntries = Object.entries(stock.lights || {});
+                      const isFocused = focusedCode === stock.code;
+                      const ret = stock.validation_return_pct;
+                      const reasons = Array.isArray(d.score_reasons) ? (d.score_reasons as string[]) : [];
+                      const risks = Array.isArray(d.risk_flags) ? (d.risk_flags as string[]) : [];
+                      return (
+                        <div
+                          key={stock.code}
+                          className={`rounded-lg border bg-white p-3.5 text-xs dark:bg-gray-800 ${
+                            isFocused
+                              ? 'border-blue-500 ring-2 ring-blue-200 dark:ring-blue-900'
+                              : 'border-gray-200 dark:border-gray-700'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div>
+                              <Link
+                                to={`/stock/${stock.code}`}
+                                className="text-sm font-bold text-blue-600 hover:underline dark:text-blue-400"
+                              >
+                                {stock.name || stock.code} ({stock.code})
+                              </Link>
+                              {d.market_regime_label && (
+                                <span className="ml-2 rounded bg-gray-100 px-1.5 py-0.5 text-[11px] text-gray-600 dark:bg-gray-700 dark:text-gray-300">
+                                  当时情绪：{String(d.market_regime_label)}
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-right">
+                              <span className="text-base font-bold text-indigo-600 dark:text-indigo-400">
+                                {Number(stock.score || 0).toFixed(1)}分
+                              </span>
+                              <span className="ml-1.5 text-gray-500">· {stock.light_count}项通过</span>
+                            </div>
+                          </div>
+
+                          {/* 价格与验证时间对比 */}
+                          <div className="mt-2 rounded bg-gray-50 p-2 dark:bg-gray-900/70">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span>
+                                信号价：<b>¥{Number(stock.signal_price).toFixed(2)}</b>
+                                {' → '}
+                                验证价：
+                                <b>
+                                  {stock.validation_price != null
+                                    ? `¥${Number(stock.validation_price).toFixed(2)}`
+                                    : '待验证'}
+                                </b>
+                              </span>
+                              {ret != null && (
+                                <span className={`font-bold ${ret >= 0 ? 'text-red-600' : 'text-green-600'}`}>
+                                  {ret >= 0 ? '+' : ''}
+                                  {ret.toFixed(2)}%
+                                </span>
+                              )}
+                            </div>
+                            <div className="mt-1 flex flex-wrap gap-3 text-[11px] text-gray-500">
+                              <span>扫描时间：{formatDateTime(run.created_at)}</span>
+                              <span>
+                                验证时间：{stock.validated_at ? formatDateTime(stock.validated_at) : '尚未到达验证窗口'}
+                              </span>
+                            </div>
+                          </div>
+
+                          {/* 检查项 / 亮灯详情 */}
+                          {lightsEntries.length > 0 && (
+                            <div className="mt-2 flex flex-wrap gap-1.5">
+                              {lightsEntries.map(([k, ok]) => (
+                                <span
+                                  key={k}
+                                  className={`rounded px-2 py-0.5 text-[11px] ${
+                                    ok
+                                      ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-900/30 dark:text-emerald-300 dark:border-emerald-800'
+                                      : 'bg-gray-100 text-gray-400 dark:bg-gray-700'
+                                  }`}
+                                >
+                                  {ok ? '●' : '○'} {SIGNAL_CHECK_LABELS[k] || k}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+
+                          {/* 当时指标快照 */}
+                          <div className="mt-2 space-y-1 text-[11px] text-gray-600 dark:text-gray-300">
+                            <div className="flex flex-wrap gap-x-3 gap-y-0.5">
+                              {d.change_percent != null && <span>当时涨幅：{Number(d.change_percent) >= 0 ? '+' : ''}{Number(d.change_percent).toFixed(2)}%</span>}
+                              {d.turnover_rate != null && <span>换手：{Number(d.turnover_rate).toFixed(2)}%</span>}
+                              {d.chan_signal && <span>缠论信号：{String(d.chan_signal)}</span>}
+                              {d.resonance_type && d.resonance_type !== 'NONE' && <span>共振：{String(d.resonance_type)}</span>}
+                              {d.bias10 != null && <span>BIAS10：{d.bias10}%</span>}
+                              {d.rsi14 != null && <span>RSI14：{d.rsi14}</span>}
+                              {d.clv != null && <span>CLV：{d.clv}</span>}
+                              {d.rsrs_right != null && <span>RSRS：{d.rsrs_right}</span>}
+                              {d.projected_volume_ratio != null && <span>量比：{d.projected_volume_ratio}</span>}
+                              {d.main_net_inflow_5d_wan != null && <span>5日主力：{d.main_net_inflow_5d_wan}万</span>}
+                            </div>
+                            {(d.ma5 != null || d.ma10 != null || d.ma20 != null || d.ma60 != null) && (
+                              <div>
+                                均线：MA5 {d.ma5 ?? '--'} · MA10 {d.ma10 ?? '--'} · MA20 {d.ma20 ?? '--'}
+                                {d.ma60 != null ? ` · MA60 ${d.ma60}` : ''}
+                              </div>
+                            )}
+                            {(d.daily_zs_zd != null || d.stop_loss_ref != null || d.target_ref != null) && (
+                              <div>
+                                {d.daily_zs_zd != null && `日线中枢 [${d.daily_zs_zd}, ${d.daily_zs_zg ?? '--'}] · `}
+                                {d.stop_loss_ref != null && `止损参考 ${d.stop_loss_ref} · `}
+                                {d.target_ref != null && `目标参考 ${d.target_ref}`}
+                              </div>
+                            )}
+                            {(d.action_hint || d.sell_plan) && (
+                              <div className="rounded bg-blue-50 px-2 py-1 text-blue-800 dark:bg-blue-900/20 dark:text-blue-200">
+                                当时计划：{String(d.action_hint || d.sell_plan)}
+                              </div>
+                            )}
+                            {reasons.length > 0 && (
+                              <div className="text-emerald-700 dark:text-emerald-300">
+                                亮点：{reasons.join('；')}
+                              </div>
+                            )}
+                            {risks.length > 0 && (
+                              <div className="text-amber-600 dark:text-amber-400">
+                                风险提示：{risks.join('；')}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
-            <div className="flex flex-wrap gap-2">
-              {run.stocks.map((stock) => (
-                <span key={stock.code} className="rounded bg-gray-100 px-2 py-1 dark:bg-gray-700">
-                  {stock.name} {stock.validation_return_pct == null
-                    ? '待验证'
-                    : `${stock.validation_return_pct >= 0 ? '+' : ''}${stock.validation_return_pct.toFixed(2)}%`}
-                </span>
-              ))}
-            </div>
-          </div>
-        ))}
+          );
+        })}
       </div>
     </section>
   );
